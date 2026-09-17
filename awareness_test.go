@@ -196,7 +196,6 @@ func TestAwarenessCursorPosition(t *testing.T) {
 
 	// Clock should equal len(steps) (constructor at 0 plus one bump
 	// per SetLocalState).
-	//nolint:gosec // clock value is len(steps) in a small test.
 	if c, ok := h.awarenessMetaClock(t, node, 501); !ok || int(c) != len(steps) {
 		t.Errorf("node clock for 501 = %d, want %d", c, len(steps))
 	}

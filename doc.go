@@ -1,119 +1,152 @@
+// Package goyjs is Yjs for Go: yrs, the Rust port of Yjs, compiled to
+// WebAssembly and run under wazero, so the package is pure Go to its
+// consumers. The scope is what a Yjs participant needs on the server
+// side: Y.Doc lifecycle, update apply and encode in lib0 v1 and v2,
+// state vectors and diffs, a read-only walk over YMap and YArray for
+// materialising a document into something else, writes of strings,
+// maps and arrays into root types, and the awareness protocol.
+//
+// One wasm instance serves one Doc. The instance is single-threaded,
+// so every call into it goes through the Doc's mutex; goroutines may
+// share a *Doc and will queue on that mutex. Close drops the instance,
+// which is how its memory comes back - wasm linear memory only grows.
+//
+// A yrs panic, which aborted the process under the cgo binding this
+// package grew out of, is a wasm trap here. It surfaces as a
+// *TrapError from the call that caused it, or as a panic carrying one
+// from the methods that return no error, and the Doc is dead
+// afterwards.
 package goyjs
 
-// #include <stdlib.h>
-// #include "libyrs.h"
-import "C"
-
 import (
+	"context"
+	"fmt"
 	"runtime"
 	"sync"
-	"unsafe"
+	"sync/atomic"
+
+	"github.com/tetratelabs/wazero/api"
 )
 
-// Doc is a y-crdt document handle (Y.Doc in Yjs terminology).
+// Doc is a Yjs document (Y.Doc in Yjs terminology), backed by its own
+// wasm instance.
 //
-// Concurrent access is serialized internally: yffi requires that at most
-// one transaction is active per document at any time, and the binding
-// enforces that with a sync.Mutex. Multiple goroutines may share a *Doc
-// safely; they will queue on the mutex around each transaction.
+// Concurrent access is serialised internally: a wasm instance is
+// single-threaded, and the binding funnels every call through a mutex.
+// A ReadTxn or WriteTxn holds that mutex until it is committed, so
+// nothing else can touch the document while one is open.
 type Doc struct {
-	// txMu guards transaction lifecycle. yffi panics (or worse) if a
-	// second transaction is opened on a doc that already has one
-	// outstanding, so all txn opens/commits go through this mutex.
+	// txMu serialises calls into the instance. A ReadTxn or WriteTxn
+	// holds it for its lifetime.
 	txMu sync.Mutex
 
-	// closeMu guards Close so it can only run once and so it can wait
-	// for any in-flight transaction to commit before destroying the
-	// underlying YDoc.
+	// reading is the open ReadTxn, if any. Reads that take no
+	// transaction argument - Array.Len - go through it when the
+	// caller has one open, instead of deadlocking on txMu.
+	reading atomic.Pointer[ReadTxn]
+
+	// closeMu guards Close so it runs once and waits for any in-flight
+	// call before dropping the instance.
 	closeMu sync.Mutex
 	closed  bool
-	ptr     *C.YDoc
+	inst    *instance
+	cleanup runtime.Cleanup
 }
 
-// New creates a new Y.Doc with a yrs-assigned client ID.
+// New creates a Y.Doc with a yrs-assigned client ID.
 //
-// The caller must invoke Close() when finished; a finalizer is set as a
-// safety net but should not be relied on.
+// Call Close when finished. A cleanup drops the instance if a Doc is
+// collected unclosed, as a safety net; it should not be relied on,
+// because until it runs the instance's memory is held.
+//
+// New panics if the embedded module cannot be loaded or instantiated.
+// The module is a build artifact checked at load, so that is a broken
+// build or an exhausted machine, not a condition to handle.
 func New() *Doc {
-	return newDocFromPtr(C.ydoc_new())
+	return newDoc(0)
 }
 
-// NewWithClientID creates a new Y.Doc with the supplied client ID.
+// NewWithClientID creates a Y.Doc with the supplied client ID.
 //
-// Two clients sharing the same ID and producing updates concurrently will
-// corrupt the document; choose IDs accordingly.
+// IDs are 53-bit, so they survive a JavaScript number; NewWithClientID
+// panics for a larger one, because yrs would silently mask it and the
+// ID would read back different. Two clients sharing an ID and
+// producing updates concurrently corrupt the document; choose IDs
+// accordingly. An ID of 0 asks yrs to generate one, as New does.
 func NewWithClientID(id uint64) *Doc {
-	opts := C.yoptions()
-	opts.id = C.uint64_t(id)
-
-	return newDocFromPtr(C.ydoc_new_with_options(opts))
+	return newDoc(id)
 }
 
-func newDocFromPtr(p *C.YDoc) *Doc {
-	d := &Doc{ptr: p}
-	runtime.SetFinalizer(d, func(x *Doc) { x.Close() })
+func newDoc(clientID uint64) *Doc {
+	inst, err := newInstance(clientID)
+	if err != nil {
+		panic(fmt.Sprintf("goyjs: create document: %v", err))
+	}
+
+	d := &Doc{inst: inst}
+
+	// The cleanup closes the module directly: it must not reach the
+	// Doc, or the Doc would never become unreachable.
+	d.cleanup = runtime.AddCleanup(d, func(mod api.Module) {
+		_ = mod.Close(context.Background())
+	}, inst.mod)
 
 	return d
 }
 
-// Close releases the underlying YDoc. Safe to call more than once.
+// Close drops the document's wasm instance and returns its memory.
+// Safe to call more than once. Using the Doc, or a Map, Array or
+// transaction obtained from it, after Close panics.
 func (d *Doc) Close() {
 	d.closeMu.Lock()
 	defer d.closeMu.Unlock()
+
 	if d.closed {
 		return
 	}
+
 	d.closed = true
-	runtime.SetFinalizer(d, nil)
-	// Serialize against any in-flight transaction.
+	d.cleanup.Stop()
+
+	// Serialise against any in-flight call or open transaction.
 	d.txMu.Lock()
-	C.ydoc_destroy(d.ptr)
-	d.ptr = nil
-	d.txMu.Unlock()
+	defer d.txMu.Unlock()
+
+	d.inst.close()
+	d.inst = nil
 }
 
 // ClientID returns the document's client ID.
 func (d *Doc) ClientID() uint64 {
-	return uint64(C.ydoc_id(d.ptr))
-}
-
-// Clone duplicates the document's state into a new Doc instance.
-func (d *Doc) Clone() *Doc {
-	return newDocFromPtr(C.ydoc_clone(d.ptr))
-}
-
-// withReadTxn runs fn inside a read transaction, committing it before
-// returning. The transaction is freed even if fn panics.
-func (d *Doc) withReadTxn(fn func(txn *C.YTransaction)) {
 	d.txMu.Lock()
 	defer d.txMu.Unlock()
 
-	txn := C.ydoc_read_transaction(d.ptr)
-	defer C.ytransaction_commit(txn)
+	in := d.live()
 
-	fn(txn)
-}
-
-// withWriteTxn runs fn inside a write transaction with the provided
-// origin tag (may be nil/empty), committing it before returning.
-func (d *Doc) withWriteTxn(origin []byte, fn func(txn *C.YTransaction)) {
-	d.txMu.Lock()
-	defer d.txMu.Unlock()
-
-	var (
-		oPtr *C.char
-		oLen C.uint32_t
-	)
-
-	if len(origin) > 0 {
-		oPtr = (*C.char)(unsafe.Pointer(&origin[0]))
-		oLen = C.uint32_t(len(origin))
+	id, err := in.call("doc_client_id", in.docClientID, uint64(in.handle))
+	if err != nil {
+		panic(err)
 	}
 
-	txn := C.ydoc_write_transaction(d.ptr, oLen, oPtr)
-	defer C.ytransaction_commit(txn)
+	return id
+}
 
-	fn(txn)
-	// Pin origin for the lifetime of the call.
-	runtime.KeepAlive(origin)
+// live returns the instance for a call made under txMu, panicking if
+// the Doc has been closed. Under the cgo binding a closed Doc was a
+// nil pointer into C; a clear panic is the improvement available
+// without changing the API.
+func (d *Doc) live() *instance {
+	if d.inst == nil {
+		panic("goyjs: use of a closed Doc")
+	}
+
+	return d.inst
+}
+
+// locked runs fn with the instance under txMu.
+func (d *Doc) locked(fn func(in *instance) error) error {
+	d.txMu.Lock()
+	defer d.txMu.Unlock()
+
+	return fn(d.live())
 }

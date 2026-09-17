@@ -22,18 +22,25 @@ participant needs on the server side:
 
 Spike-quality, extracted from
 [elephant-collab](https://github.com/ttab/elephant-collab), where the
-binding grew up against cgo and yffi. The move to wasm happens in two
-steps and **this commit is the first**: the Rust crate, the ABI it
-exports and the committed `yrs.wasm` are here and specified; the Go
-files at the package root are still the cgo binding they were in
-elephant-collab, and are rewritten against the module next. Until
-then the package does not build.
+binding grew up against cgo and yffi. The move to wasm is complete:
+the Rust crate exports the ABI in [`docs/abi.md`](docs/abi.md), the
+committed `yrs.wasm` is embedded with `go:embed`, and the Go files at
+the package root call it through wazero. The module builds with
+`CGO_ENABLED=0` and cross-compiles with plain `go build`.
 
-The public Go API does not change across the rewrite: `Doc`, `ReadTxn`,
+The public Go API is the one the cgo binding had: `Doc`, `ReadTxn`,
 `WriteTxn`, `Map`, `Array`, `Value`, `Input`, the update and state
-vector methods and the awareness types stay as they are, and the Node
-conformance harness proves the wasm build wire-compatible the same way
-it proved the cgo one.
+vector methods and the awareness types, and the Node conformance
+harness proves the wasm build wire-compatible the same way it proved
+the cgo one. Two things did change:
+
+- `Doc.Clone` is gone. It was a second handle to the same yrs store,
+  not a copy, and nothing used it.
+- A yrs panic is an error, not a dead process. See "Errors and traps".
+
+The surface is due a review before the first tag: `WriteTxn` in
+particular is a mutex scope that no write method accepts, kept for
+compatibility.
 
 ## How it is built
 
@@ -42,8 +49,9 @@ rust/                    the crate: yrs behind a flat ABI, see docs/abi.md
 yrs.wasm                 the crate compiled to wasm32-wasip1 (committed)
 scripts/build-wasm.sh    rebuilds yrs.wasm in the pinned Docker image
 docs/abi.md              the export set, the tree encoding, the error path
-*.go                     the goyjs package
-internal/lib0/           lib0 varuint/varstring primitives for the awareness codec
+*.go                     the goyjs package; wasm.go is the wazero plumbing
+internal/lib0/           lib0 varuint/varstring primitives, shared by the awareness
+                         codec and the tree codec
 testdata/node/           the yjs + y-protocols conformance helper
 ```
 
@@ -97,8 +105,10 @@ Each test exchanges updates and state vectors between a real `yjs` Doc
 and a Go `Doc` and checks that content converges - maps, arrays,
 nested structures, v1 and v2 encoding, YText transport, concurrent
 edits, bulk updates. If `node_modules` is missing the conformance tests
-skip with a hint rather than fail; the tests in `doc_test.go` and the
-lib0 tests run regardless.
+skip with a hint rather than fail; the tests in `doc_test.go`,
+`wasm_test.go` and the lib0 tests run regardless. `write_test.go`
+covers the write path against yjs: nested `Input` values applied on
+the Node side read back as the same `Y.Map` and `Y.Array` structure.
 
 ## API sketch
 
@@ -112,8 +122,7 @@ if err := d.ApplyUpdateV1(update); err != nil { /* ... */ }
 // Compute a delta against a peer's state vector.
 diff := d.EncodeDiffV1(peerSV)
 
-// Walk a root YMap. Resolve the root handle off the Doc first, then
-// open a ReadTxn for the reads.
+// Walk a root YMap under a ReadTxn.
 root := d.Map("document")
 txn := d.NewReadTxn()
 defer txn.Commit()
@@ -122,6 +131,62 @@ root.ForEach(txn, func(key string, v goyjs.Value) bool {
     return true
 })
 ```
+
+## Transaction model
+
+A `Doc` is one wasm instance, and a wasm instance is single-threaded,
+so every call into it goes through the `Doc`'s mutex. Goroutines may
+share a `*Doc`; they queue on that mutex.
+
+A `ReadTxn` holds the mutex until `Commit`, which is what makes it a
+consistent view: nothing can change the document while one is open.
+It is also a cache. The first read of a root under a transaction
+exports that root's whole subtree from the module in one call; every
+read after it - nested maps and arrays included - is Go memory
+access. A `Value` is a snapshot of the subtree it was read from, and
+stays valid after the transaction is committed and after the `Doc` is
+closed. Nothing crosses to the module for a transaction: each export
+opens and commits its own yrs transaction.
+
+`Doc.Map(name)` and `Doc.Array(name)` are handles and touch nothing,
+so unlike the cgo binding they can be called with a `ReadTxn` open.
+Reading a root the document has never seen yields an empty container
+and creates nothing.
+
+`Array.Len()` takes no transaction. On a nested array it reads the
+snapshot; on a root array it reads through the `Doc`'s open `ReadTxn`
+if there is one, else under a transaction of its own.
+
+A `WriteTxn` holds the mutex until `Commit` and does nothing else. The
+write methods - `MapSet`, `MapSetString`, `MapDelete`, `ArrayPush`,
+`ArrayPushString` - each take the mutex and make one call into the
+module, which opens and commits its own yrs transaction and creates
+the root if the document has not seen it.
+
+## Errors and traps
+
+`ApplyUpdateV1` and `ApplyUpdateV2` return `ErrEmptyUpdate` for no
+bytes and an `*ApplyError` carrying the ABI code and yrs's message for
+bytes the module refuses: `DECODE` when they are not an update in the
+requested encoding, `APPLY` when they are but cannot be integrated.
+
+A yrs panic - historically a malformed v2 update - is a wasm trap. It
+surfaces as a `*TrapError` from the call that caused it, carrying the
+export's name and whatever the module wrote to stderr, which is the
+panic message. The `Doc` is unusable afterwards; every later call
+fails the same way, and `Close` is the only thing left to do with it.
+Under cgo the same panic aborted the process.
+
+Methods that return no error - `StateVectorV1`, `EncodeDiffV1`, the
+readers - panic with the error when the module fails them. Those
+failures are a trap or a caller bug (a state vector that does not
+decode), neither of which the cgo binding could report at all.
+
+`New` and `NewWithClientID` panic if the embedded module cannot be
+loaded or instantiated: the module is a build artifact checked at
+load, so that is a broken build or an exhausted machine.
+`NewWithClientID` also panics for an ID above 2^53-1, which yjs cannot
+represent and yrs would silently mask.
 
 ## Awareness
 

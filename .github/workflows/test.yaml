@@ -1,0 +1,46 @@
+# The Go side: build without cgo, cross-compile, vet, lint and run the
+# tests against the reference yjs through the Node helper.
+name: Go
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: Build, lint and test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+
+      - name: Build
+        run: CGO_ENABLED=0 go build -o /dev/null ./...
+
+      - name: Cross-compile
+        run: |
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o /dev/null ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /dev/null ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.13.2
+
+      - name: Node helper dependencies
+        run: cd testdata/node && npm ci
+
+      - name: Test
+        run: go test -race ./...

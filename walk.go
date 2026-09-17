@@ -1,11 +1,8 @@
 package goyjs
 
-// #include <stdlib.h>
-// #include "libyrs.h"
-import "C"
-
 import (
-	"unsafe"
+	"fmt"
+	"sync"
 )
 
 // Kind identifies the concrete shape of a Value returned by the
@@ -24,31 +21,34 @@ const (
 	KindJSONMap
 	KindArray   // YArray shared type.
 	KindMap     // YMap shared type.
-	KindText    // YText shared type (opaque; tree walk does not enter it).
-	KindXMLElem // YXmlElement shared type (opaque).
-	KindXMLText // YXmlText shared type (opaque).
+	KindText    // YText shared type; RichString renders it.
+	KindXMLElem // YXmlElement shared type; RichString renders it.
+	KindXMLText // YXmlText shared type; RichString renders it.
 	KindXMLFrag // YXmlFragment shared type (opaque).
 	KindDoc     // Subdocument (opaque).
 	KindWeak    // YWeakLink (opaque).
 )
 
-// Value is the decoded form of a yffi YOutput cell. Scalar payloads are
-// copied into Go-owned memory at decode time; shared-type values
-// (KindMap, KindArray, ...) carry a borrowed Branch pointer that is
-// owned by the originating Doc and remains valid for the document's
-// lifetime.
+// Value is one node of an exported document tree. It is a plain Go
+// value: scalars are copied, and a shared container (KindMap,
+// KindArray) carries its whole subtree, decoded, so the Map or Array
+// obtained from it reads Go memory and makes no further call into the
+// module. A Value stays valid after its ReadTxn is committed and after
+// the Doc is closed; it is a snapshot, not a view.
 type Value struct {
-	kind   Kind
-	bool   bool
-	int    int64
-	float  float64
-	str    string
-	bytes  []byte
-	branch *C.Branch // borrowed; owned by the source Doc.
-	// JSON-shaped collections (Y_JSON_ARR / Y_JSON_MAP), decoded
-	// eagerly.
-	jsonArray []Value
-	jsonMap   map[string]Value
+	kind  Kind
+	bool  bool
+	int   int64
+	float float64
+	// str is the string payload of KindString, and the rendered text
+	// of KindText, KindXMLText and KindXMLElem; the accessors keep the
+	// two apart.
+	str   string
+	bytes []byte
+	// list holds the elements of KindJSONArray and KindArray, dict
+	// the entries of KindJSONMap and KindMap; kind says which.
+	list []Value
+	dict map[string]Value
 }
 
 // Kind reports the value's shape.
@@ -63,60 +63,72 @@ func (v Value) Int() int64 { return v.int }
 // Float returns the floating-point payload (Kind == KindFloat).
 func (v Value) Float() float64 { return v.float }
 
-// String returns the string payload (Kind == KindString).
-func (v Value) String() string { return v.str }
+// String returns the string payload when Kind == KindString and ""
+// otherwise. It is not a fmt.Stringer rendering: a rich type's text
+// comes from RichString, and every other kind is "".
+func (v Value) String() string {
+	if v.kind != KindString {
+		return ""
+	}
+
+	return v.str
+}
 
 // Bytes returns the binary payload (Kind == KindBytes).
 func (v Value) Bytes() []byte { return v.bytes }
 
 // JSONArray returns the JSON-shaped array payload (Kind == KindJSONArray).
-func (v Value) JSONArray() []Value { return v.jsonArray }
+func (v Value) JSONArray() []Value {
+	if v.kind != KindJSONArray {
+		return nil
+	}
+
+	return v.list
+}
 
 // JSONMap returns the JSON-shaped map payload (Kind == KindJSONMap).
-func (v Value) JSONMap() map[string]Value { return v.jsonMap }
+func (v Value) JSONMap() map[string]Value {
+	if v.kind != KindJSONMap {
+		return nil
+	}
 
-// Map returns a borrowed handle to the nested YMap when Kind == KindMap.
-// The returned *Map is valid for the document's lifetime; operations on
-// it still require an active transaction.
+	return v.dict
+}
+
+// Map returns the nested YMap when Kind == KindMap, and nil otherwise.
+// The Map reads the subtree the Value already holds; the ReadTxn its
+// methods take is accepted for uniformity with root maps and may be
+// the one the Value was read under.
 func (v Value) Map() *Map {
-	if v.kind != KindMap || v.branch == nil {
+	if v.kind != KindMap {
 		return nil
 	}
 
-	return &Map{branch: v.branch}
+	return &Map{entries: v.dict}
 }
 
-// Array returns a borrowed handle to the nested YArray when
-// Kind == KindArray. The returned *Array is valid for the document's
-// lifetime; operations on it still require an active transaction.
+// Array returns the nested YArray when Kind == KindArray, and nil
+// otherwise. See Map.
 func (v Value) Array() *Array {
-	if v.kind != KindArray || v.branch == nil {
+	if v.kind != KindArray {
 		return nil
 	}
 
-	return &Array{branch: v.branch}
+	return &Array{items: v.list}
 }
 
-// RichString renders the best-effort string content of a rich shared-type
-// value (YText, YXmlText, YXmlElement) and reports true. For shared types
-// with no string form (fragment, subdoc, weak) it returns ("", false).
+// RichString renders the string content of a rich shared-type value
+// and reports true: YText and YXmlText yield their plain text,
+// YXmlElement its serialised XML. For every other kind - including
+// KindString, whose payload is String - it returns ("", false).
 //
-// YText / YXmlText yield their plain text; YXmlElement yields its serialized
-// XML. The value's borrowed branch is read through the supplied transaction,
-// so the same caution as Map.Get / Array.Get applies: pass an already-open
-// ReadTxn rather than calling Doc.Map inside one.
-func (v Value) RichString(t *ReadTxn) (string, bool) {
-	if v.branch == nil {
-		return "", false
-	}
-
+// The text was rendered by the module during the export that produced
+// the Value, so the transaction argument is not consulted; it stays
+// for uniformity with the other readers.
+func (v Value) RichString(_ *ReadTxn) (string, bool) {
 	switch v.kind {
-	case KindText:
-		return cStringFree(C.ytext_string(v.branch, t.txn)), true
-	case KindXMLText:
-		return cStringFree(C.yxmltext_string(v.branch, t.txn)), true
-	case KindXMLElem:
-		return cStringFree(C.yxmlelem_string(v.branch, t.txn)), true
+	case KindText, KindXMLText, KindXMLElem:
+		return v.str, true
 	case KindUndefined, KindNull, KindBool, KindInt, KindFloat,
 		KindString, KindBytes, KindJSONArray, KindJSONMap,
 		KindArray, KindMap, KindXMLFrag, KindDoc, KindWeak:
@@ -126,251 +138,229 @@ func (v Value) RichString(t *ReadTxn) (string, bool) {
 	return "", false
 }
 
-// cStringFree converts a yffi-owned C string to a Go string and releases it
-// with ystring_destroy. A nil input yields "".
-func cStringFree(c *C.char) string {
-	if c == nil {
-		return ""
-	}
-
-	defer C.ystring_destroy(c)
-
-	return C.GoString(c)
-}
-
-// ReadTxn is a read-only yrs transaction. It must be released with
-// Commit. Open a single transaction per Doc and use it across all reads
-// in a logical "view" — yrs serializes transactions per document and the
-// binding enforces that with a mutex.
+// ReadTxn is a consistent read view of a Doc. It holds the document's
+// mutex until Commit, so nothing can change underneath it, and it
+// caches each root it exports: the first read of a root fetches the
+// whole subtree in one call into the module, and every read after that
+// - nested maps and arrays included - is Go memory access.
+//
+// Nothing crosses to the module for a ReadTxn; each export opens and
+// commits its own yrs transaction. The type is the binding's mutex
+// scope and cache.
 type ReadTxn struct {
 	doc *Doc
-	txn *C.YTransaction
+
+	// mu guards the cache. The transaction's owner holds txMu, but a
+	// no-transaction read such as Array.Len from another goroutine
+	// may look the cache up concurrently.
+	mu    sync.Mutex
+	roots map[rootRef]Value
+	open  bool
 }
 
-// NewReadTxn opens a read transaction on the document.
+type rootRef struct {
+	kind rootKind
+	name string
+}
+
+// NewReadTxn opens a read transaction on the document. Commit it to
+// release the document; until then every other call on the Doc blocks.
 //
-// IMPORTANT: do not call Map(name) / Array(name) on the Doc while
-// holding a ReadTxn — those calls take an internal write lock on the
-// underlying yrs document and will deadlock against this transaction.
-// Resolve root-type handles via Doc.Map / Doc.Array before opening the
-// transaction.
+// Doc.Map and Doc.Array may be called before or after this; unlike the
+// cgo binding, they touch nothing and cannot deadlock against an open
+// transaction. Resolving roots first remains the idiomatic order.
 func (d *Doc) NewReadTxn() *ReadTxn {
 	d.txMu.Lock()
 
-	return &ReadTxn{doc: d, txn: C.ydoc_read_transaction(d.ptr)}
+	if d.inst == nil {
+		d.txMu.Unlock()
+		panic("goyjs: use of a closed Doc")
+	}
+
+	t := &ReadTxn{doc: d, roots: make(map[rootRef]Value), open: true}
+	d.reading.Store(t)
+
+	return t
 }
 
-// Commit releases the transaction.
+// Commit releases the transaction. Safe to call more than once.
 func (t *ReadTxn) Commit() {
-	if t.txn == nil {
+	if !t.open {
 		return
 	}
-	C.ytransaction_commit(t.txn)
-	t.txn = nil
+
+	t.open = false
+	t.doc.reading.Store(nil)
 	t.doc.txMu.Unlock()
 }
 
-// Map returns a borrowed handle to the root YMap with the given name.
-// Calling this on the Doc (rather than on a ReadTxn) is intentional:
-// the underlying yffi `ymap` call may need to take a write lock to
-// create the root type, so it must run outside any active transaction.
-// The returned handle is valid for the document's lifetime.
+// root returns the exported tree of a named root, from the cache or
+// the module.
+func (t *ReadTxn) root(kind rootKind, name string) Value {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if !t.open {
+		panic("goyjs: read through a committed ReadTxn")
+	}
+
+	ref := rootRef{kind: kind, name: name}
+
+	if v, ok := t.roots[ref]; ok {
+		return v
+	}
+
+	v := t.doc.live().exportRoot(kind, name)
+	t.roots[ref] = v
+
+	return v
+}
+
+// exportRoot fetches a root's whole subtree. The caller holds txMu.
+func (in *instance) exportRoot(kind rootKind, name string) Value {
+	op := "export"
+
+	ptr, n, err := in.putString(name)
+	if err != nil {
+		panic(err)
+	}
+
+	defer in.free(ptr, n)
+
+	buf, err := in.buffer(op, in.export,
+		uint64(in.handle), uint64(kind), uint64(ptr), uint64(n), 0, 0)
+	if err != nil {
+		panic(err)
+	}
+
+	v, err := decodeTree(buf)
+	if err != nil {
+		panic(err)
+	}
+
+	if want := map[rootKind]Kind{rootMap: KindMap, rootArray: KindArray}[kind]; v.kind != want {
+		panic(fmt.Sprintf("goyjs: export of root %q returned kind %d, want %d", name, v.kind, want))
+	}
+
+	return v
+}
+
+// rootValue reads a root under a transaction: the one given, else the
+// one the Doc has open, else a transaction of its own for the call.
+func (d *Doc) rootValue(t *ReadTxn, kind rootKind, name string) Value {
+	if t == nil {
+		t = d.reading.Load()
+	}
+
+	if t != nil {
+		if t.doc != d {
+			panic("goyjs: ReadTxn belongs to another Doc")
+		}
+
+		return t.root(kind, name)
+	}
+
+	d.txMu.Lock()
+	defer d.txMu.Unlock()
+
+	return d.live().exportRoot(kind, name)
+}
+
+// Map returns a handle to the root YMap with the given name. The
+// handle is valid for the document's lifetime; its reads take a
+// ReadTxn. Reading creates nothing: a root the document has never seen
+// reads as an empty map and stays absent.
 func (d *Doc) Map(name string) *Map {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-
-	d.txMu.Lock()
-	defer d.txMu.Unlock()
-
-	b := C.ymap(d.ptr, cName)
-	if b == nil {
-		return nil
-	}
-
-	return &Map{branch: b}
+	return &Map{doc: d, name: name}
 }
 
-// Array returns a borrowed handle to the root YArray with the given
-// name. See Map for the rationale on why this lives on Doc.
+// Array returns a handle to the root YArray with the given name. See
+// Map.
 func (d *Doc) Array(name string) *Array {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-
-	d.txMu.Lock()
-	defer d.txMu.Unlock()
-
-	b := C.yarray(d.ptr, cName)
-	if b == nil {
-		return nil
-	}
-
-	return &Array{branch: b}
+	return &Array{doc: d, name: name}
 }
 
-// Map is a borrowed read-only view into a YMap. Operations require an
-// active ReadTxn.
+// Map is a read-only view of a YMap: a root, resolved through the
+// ReadTxn each read takes, or a nested map carrying its decoded
+// entries.
 type Map struct {
-	branch *C.Branch
+	doc     *Doc
+	name    string
+	entries map[string]Value
+}
+
+func (m *Map) resolve(t *ReadTxn) map[string]Value {
+	if m.doc == nil {
+		return m.entries
+	}
+
+	return m.doc.rootValue(t, rootMap, m.name).dict
 }
 
 // Len returns the number of entries in the map.
 func (m *Map) Len(t *ReadTxn) int {
-	return int(C.ymap_len(m.branch, t.txn))
+	return len(m.resolve(t))
 }
 
 // Get returns the value stored under key and true if present, or a zero
 // Value and false otherwise.
 func (m *Map) Get(t *ReadTxn, key string) (Value, bool) {
-	cKey := C.CString(key)
-	defer C.free(unsafe.Pointer(cKey))
-	out := C.ymap_get(m.branch, t.txn, cKey)
-	if out == nil {
-		return Value{}, false
-	}
-	defer C.youtput_destroy(out)
-	return decodeOutput(out), true
+	v, ok := m.resolve(t)[key]
+
+	return v, ok
 }
 
 // ForEach iterates the map's entries in unspecified order. Iteration
 // stops early if fn returns false.
 func (m *Map) ForEach(t *ReadTxn, fn func(key string, value Value) bool) {
-	it := C.ymap_iter(m.branch, t.txn)
-	defer C.ymap_iter_destroy(it)
-	for {
-		entry := C.ymap_iter_next(it)
-		if entry == nil {
-			return
-		}
-		key := C.GoString(entry.key)
-		v := decodeOutput(entry.value)
-		stop := !fn(key, v)
-		C.ymap_entry_destroy(entry)
-		if stop {
+	for k, v := range m.resolve(t) {
+		if !fn(k, v) {
 			return
 		}
 	}
 }
 
-// Array is a borrowed read-only view into a YArray.
+// Array is a read-only view of a YArray: a root, or a nested array
+// carrying its decoded elements.
 type Array struct {
-	branch *C.Branch
+	doc   *Doc
+	name  string
+	items []Value
 }
 
-// Len returns the number of elements in the array.
+func (a *Array) resolve(t *ReadTxn) []Value {
+	if a.doc == nil {
+		return a.items
+	}
+
+	return a.doc.rootValue(t, rootArray, a.name).list
+}
+
+// Len returns the number of elements in the array. It takes no
+// transaction: a nested array holds its elements, and a root array is
+// read through the Doc's open ReadTxn if there is one, else under a
+// transaction of its own.
 func (a *Array) Len() int {
-	return int(C.yarray_len(a.branch))
+	return len(a.resolve(nil))
 }
 
 // Get returns the element at index i and true, or a zero Value and
 // false if i is out of range.
 func (a *Array) Get(t *ReadTxn, i int) (Value, bool) {
-	out := C.yarray_get(a.branch, t.txn, C.uint32_t(i))
-	if out == nil {
+	items := a.resolve(t)
+	if i < 0 || i >= len(items) {
 		return Value{}, false
 	}
-	defer C.youtput_destroy(out)
-	return decodeOutput(out), true
+
+	return items[i], true
 }
 
 // ForEach iterates the array's elements in order. Iteration stops early
 // if fn returns false.
 func (a *Array) ForEach(t *ReadTxn, fn func(i int, value Value) bool) {
-	it := C.yarray_iter(a.branch, t.txn)
-	defer C.yarray_iter_destroy(it)
-	for i := 0; ; i++ {
-		out := C.yarray_iter_next(it)
-		if out == nil {
+	for i, v := range a.resolve(t) {
+		if !fn(i, v) {
 			return
 		}
-		v := decodeOutput(out)
-		stop := !fn(i, v)
-		C.youtput_destroy(out)
-		if stop {
-			return
-		}
-	}
-}
-
-// decodeOutput converts a yffi YOutput cell to a goyjs Value. Scalars
-// are copied into Go memory; shared-type cells capture the borrowed
-// Branch pointer (which is owned by the source Doc and outlives any
-// transaction).
-//
-//nolint:gocyclo // tag dispatch is naturally branchy.
-func decodeOutput(out *C.YOutput) Value {
-	if out == nil {
-		return Value{kind: KindUndefined}
-	}
-	tag := int8(out.tag)
-	switch tag {
-	case C.Y_JSON_NULL:
-		return Value{kind: KindNull}
-	case C.Y_JSON_UNDEF:
-		return Value{kind: KindUndefined}
-	case C.Y_JSON_BOOL:
-		flag := *(*C.uint8_t)(unsafe.Pointer(&out.value))
-		return Value{kind: KindBool, bool: flag != 0}
-	case C.Y_JSON_NUM:
-		f := *(*C.double)(unsafe.Pointer(&out.value))
-		return Value{kind: KindFloat, float: float64(f)}
-	case C.Y_JSON_INT:
-		i := *(*C.int64_t)(unsafe.Pointer(&out.value))
-		return Value{kind: KindInt, int: int64(i)}
-	case C.Y_JSON_STR:
-		strPtr := *(**C.char)(unsafe.Pointer(&out.value))
-		return Value{kind: KindString, str: C.GoString(strPtr)}
-	case C.Y_JSON_BUF:
-		bufPtr := *(**C.char)(unsafe.Pointer(&out.value))
-		n := int(out.len)
-		return Value{kind: KindBytes, bytes: C.GoBytes(unsafe.Pointer(bufPtr), C.int(n))}
-	case C.Y_JSON_ARR:
-		arrPtr := *(**C.YOutput)(unsafe.Pointer(&out.value))
-		n := int(out.len)
-		if n == 0 || arrPtr == nil {
-			return Value{kind: KindJSONArray, jsonArray: nil}
-		}
-		cells := unsafe.Slice(arrPtr, n)
-		items := make([]Value, n)
-		for i := range cells {
-			items[i] = decodeOutput(&cells[i])
-		}
-		return Value{kind: KindJSONArray, jsonArray: items}
-	case C.Y_JSON_MAP:
-		mapPtr := *(**C.YMapEntry)(unsafe.Pointer(&out.value))
-		n := int(out.len)
-		if n == 0 || mapPtr == nil {
-			return Value{kind: KindJSONMap, jsonMap: map[string]Value{}}
-		}
-		cells := unsafe.Slice(mapPtr, n)
-		entries := make(map[string]Value, n)
-		for i := range cells {
-			key := C.GoString(cells[i].key)
-			entries[key] = decodeOutput(cells[i].value)
-		}
-		return Value{kind: KindJSONMap, jsonMap: entries}
-	case C.Y_ARRAY:
-		b := *(**C.Branch)(unsafe.Pointer(&out.value))
-		return Value{kind: KindArray, branch: b}
-	case C.Y_MAP:
-		b := *(**C.Branch)(unsafe.Pointer(&out.value))
-		return Value{kind: KindMap, branch: b}
-	case C.Y_TEXT:
-		b := *(**C.Branch)(unsafe.Pointer(&out.value))
-		return Value{kind: KindText, branch: b}
-	case C.Y_XML_ELEM:
-		b := *(**C.Branch)(unsafe.Pointer(&out.value))
-		return Value{kind: KindXMLElem, branch: b}
-	case C.Y_XML_TEXT:
-		b := *(**C.Branch)(unsafe.Pointer(&out.value))
-		return Value{kind: KindXMLText, branch: b}
-	case C.Y_XML_FRAG:
-		b := *(**C.Branch)(unsafe.Pointer(&out.value))
-		return Value{kind: KindXMLFrag, branch: b}
-	case C.Y_DOC:
-		return Value{kind: KindDoc}
-	case C.Y_WEAK_LINK:
-		return Value{kind: KindWeak}
-	default:
-		return Value{kind: KindUndefined}
 	}
 }

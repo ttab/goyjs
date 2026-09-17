@@ -1,134 +1,88 @@
 package goyjs
 
-// #include <stdlib.h>
-// #include "libyrs.h"
-import "C"
-
-import (
-	"runtime"
-	"unsafe"
-)
-
 // Write helpers.
 //
-// The production collab service does not produce Yjs updates — the
-// design assigns that role exclusively to clients. These methods
-// exist so the integration tests can generate updates locally
-// without spinning up the Node helper for every assertion. They
-// cover the smallest useful surface (string scalars in YMap and
-// YArray) and are intentionally not exhaustive.
+// A collaborative editing service does not produce Yjs updates - that
+// role belongs to clients - but seeding a document and driving a test
+// both need a way to. These methods cover the smallest useful surface:
+// strings, nested maps and nested arrays into root types.
+//
+// Every write is one call into the module, which opens and commits its
+// own yrs transaction around it and creates the root if the document
+// has not seen it. A missing root is therefore never an error here.
 
-// WriteTxn opens a write transaction on the document. The caller
-// must invoke Commit when done.
+// WriteTxn holds the document's mutex until Commit, so a sequence of
+// reads and writes by its holder sees no interleaving from other
+// goroutines. Nothing crosses to the module for it: each write method
+// opens and commits its own yrs transaction, and none of them takes a
+// WriteTxn, so a holder that calls one deadlocks on its own lock, as
+// under the cgo binding. The origin is recorded and unused.
 type WriteTxn struct {
-	doc *Doc
-	txn *C.YTransaction
+	doc    *Doc
+	origin []byte
+	open   bool
 }
 
 // NewWriteTxn opens a write transaction. Commit it (or pair with
-// defer) to release.
+// defer) to release the document.
 func (d *Doc) NewWriteTxn(origin []byte) *WriteTxn {
 	d.txMu.Lock()
-	var (
-		oPtr *C.char
-		oLen C.uint32_t
-	)
-	if len(origin) > 0 {
-		oPtr = (*C.char)(unsafe.Pointer(&origin[0]))
-		oLen = C.uint32_t(len(origin))
+
+	if d.inst == nil {
+		d.txMu.Unlock()
+		panic("goyjs: use of a closed Doc")
 	}
-	txn := C.ydoc_write_transaction(d.ptr, oLen, oPtr)
-	runtime.KeepAlive(origin)
-	return &WriteTxn{doc: d, txn: txn}
+
+	return &WriteTxn{doc: d, origin: append([]byte(nil), origin...), open: true}
 }
 
-// Commit releases the transaction.
+// Commit releases the transaction. Safe to call more than once.
 func (t *WriteTxn) Commit() {
-	if t.txn == nil {
+	if !t.open {
 		return
 	}
-	C.ytransaction_commit(t.txn)
-	t.txn = nil
+
+	t.open = false
 	t.doc.txMu.Unlock()
 }
 
-// MapSetString sets a YMap key to a string value. The receiver is
-// the root map's name; in production code clients perform this kind
-// of mutation via yjs in the browser.
+// MapSetString sets a key in the named root YMap to a string value.
 func (d *Doc) MapSetString(name, key, value string) error {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-	d.txMu.Lock()
-	m := C.ymap(d.ptr, cName)
-	d.txMu.Unlock()
-	if m == nil {
-		return nil
-	}
-
-	cKey := C.CString(key)
-	defer C.free(unsafe.Pointer(cKey))
-	cValue := C.CString(value)
-	defer C.free(unsafe.Pointer(cValue))
-
-	t := d.NewWriteTxn(nil)
-	defer t.Commit()
-
-	yval := C.yinput_string(cValue)
-	C.ymap_insert(m, t.txn, cKey, &yval)
-	return nil
+	return d.MapSet(name, key, String(value))
 }
 
-// MapDelete removes a key from the named root YMap. Missing keys
-// are a no-op so callers don't have to special-case the "remove on
-// disconnect after the entry has already been cleared elsewhere"
-// race.
+// MapDelete removes a key from the named root YMap. A missing key, or
+// a root the document has never seen, is a no-op, so callers need not
+// special-case the "remove on disconnect after the entry has already
+// been cleared elsewhere" race.
 func (d *Doc) MapDelete(name, key string) error {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-	d.txMu.Lock()
-	m := C.ymap(d.ptr, cName)
-	d.txMu.Unlock()
+	return d.locked(func(in *instance) error {
+		root, rootLen, err := in.putString(name)
+		if err != nil {
+			return err
+		}
 
-	if m == nil {
-		return nil
-	}
+		defer in.free(root, rootLen)
 
-	cKey := C.CString(key)
-	defer C.free(unsafe.Pointer(cKey))
+		k, kLen, err := in.putString(key)
+		if err != nil {
+			return err
+		}
 
-	t := d.NewWriteTxn(nil)
-	defer t.Commit()
+		defer in.free(k, kLen)
 
-	C.ymap_remove(m, t.txn, cKey)
-
-	return nil
+		return in.status("map_delete", in.mapDelete,
+			uint64(in.handle), uint64(root), uint64(rootLen), uint64(k), uint64(kLen), 0, 0)
+	})
 }
 
-// ArrayPushString appends a string value to the named YArray.
+// ArrayPushString appends a string value to the named root YArray.
 func (d *Doc) ArrayPushString(name, value string) error {
-	cName := C.CString(name)
-	defer C.free(unsafe.Pointer(cName))
-	d.txMu.Lock()
-	a := C.yarray(d.ptr, cName)
-	d.txMu.Unlock()
-	if a == nil {
-		return nil
-	}
-
-	cValue := C.CString(value)
-	defer C.free(unsafe.Pointer(cValue))
-
-	t := d.NewWriteTxn(nil)
-	defer t.Commit()
-
-	yval := C.yinput_string(cValue)
-	idx := C.yarray_len(a)
-	C.yarray_insert_range(a, t.txn, idx, &yval, 1)
-	return nil
+	return d.ArrayPush(name, String(value))
 }
 
-// Input is the recursive value type accepted by MapSet and
-// ArrayPush. Construct values via String, MapValue, ArrayValue.
+// Input is the recursive value type accepted by MapSet and ArrayPush.
+// Construct values with String, MapValue and ArrayValue.
 type Input struct {
 	kind inputKind
 	str  string
@@ -147,127 +101,73 @@ const (
 // String wraps a string scalar as an Input.
 func String(v string) Input { return Input{kind: inputString, str: v} }
 
-// MapValue wraps a map of nested Inputs as a YMap-valued Input.
-// Keys become YMap keys in iteration order (undefined; yjs maps
-// are unordered).
+// MapValue wraps a map of nested Inputs as a YMap-valued Input. The
+// keys become YMap keys; yjs maps are unordered.
 func MapValue(entries map[string]Input) Input {
 	return Input{kind: inputMap, mapV: entries}
 }
 
-// ArrayValue wraps a slice of nested Inputs as a YArray-valued
-// Input.
+// ArrayValue wraps a slice of nested Inputs as a YArray-valued Input.
 func ArrayValue(items ...Input) Input {
 	return Input{kind: inputArray, arrV: items}
 }
 
 // MapSet sets root[key] to value, replacing any prior value at that
 // key. value may be a String, MapValue or ArrayValue and is
-// recursively materialized into the y-crdt tree.
+// materialised recursively into the document as YMap and YArray
+// shared types, which is what a yjs client sees as nested Y.Map and
+// Y.Array.
 func (d *Doc) MapSet(root, key string, value Input) error {
-	cName := C.CString(root)
-	defer C.free(unsafe.Pointer(cName))
-	d.txMu.Lock()
-	m := C.ymap(d.ptr, cName)
-	d.txMu.Unlock()
-	if m == nil {
-		return nil
-	}
+	encoded := encodeInput(value)
 
-	cKey := C.CString(key)
-	defer C.free(unsafe.Pointer(cKey))
+	return d.locked(func(in *instance) error {
+		r, rLen, err := in.putString(root)
+		if err != nil {
+			return err
+		}
 
-	t := d.NewWriteTxn(nil)
-	defer t.Commit()
+		defer in.free(r, rLen)
 
-	yval, frees := buildYInput(value)
-	defer runAll(frees)
-	C.ymap_insert(m, t.txn, cKey, &yval)
-	return nil
+		k, kLen, err := in.putString(key)
+		if err != nil {
+			return err
+		}
+
+		defer in.free(k, kLen)
+
+		v, vLen, err := in.put(encoded)
+		if err != nil {
+			return err
+		}
+
+		defer in.free(v, vLen)
+
+		return in.status("map_set", in.mapSet,
+			uint64(in.handle), uint64(r), uint64(rLen), uint64(k), uint64(kLen), uint64(v), uint64(vLen), 0, 0)
+	})
 }
 
-// ArrayPush appends value to the named root YArray.
+// ArrayPush appends value to the named root YArray. See MapSet for
+// how value is materialised.
 func (d *Doc) ArrayPush(root string, value Input) error {
-	cName := C.CString(root)
-	defer C.free(unsafe.Pointer(cName))
-	d.txMu.Lock()
-	a := C.yarray(d.ptr, cName)
-	d.txMu.Unlock()
-	if a == nil {
-		return nil
-	}
+	encoded := encodeInput(value)
 
-	t := d.NewWriteTxn(nil)
-	defer t.Commit()
+	return d.locked(func(in *instance) error {
+		r, rLen, err := in.putString(root)
+		if err != nil {
+			return err
+		}
 
-	yval, frees := buildYInput(value)
-	defer runAll(frees)
-	idx := C.yarray_len(a)
-	C.yarray_insert_range(a, t.txn, idx, &yval, 1)
-	return nil
-}
+		defer in.free(r, rLen)
 
-// buildYInput recursively constructs a yffi YInput from a Go Input
-// tree. Returns the YInput value plus a list of cleanup callbacks
-// that free the C memory it allocated; callers must invoke them
-// after the consuming yffi call returns (yffi reads the YInput
-// synchronously and copies its data into the y-crdt tree).
-func buildYInput(in Input) (C.YInput, []func()) {
-	switch in.kind {
-	case inputString:
-		cs := C.CString(in.str)
-		return C.yinput_string(cs), []func(){func() { C.free(unsafe.Pointer(cs)) }}
-	case inputMap:
-		n := C.uint32_t(len(in.mapV))
-		if n == 0 {
-			return C.yinput_ymap(nil, nil, 0), nil
+		v, vLen, err := in.put(encoded)
+		if err != nil {
+			return err
 		}
-		keysPtr := (**C.char)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(uintptr(0)))))
-		valsPtr := (*C.YInput)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.YInput{}))))
-		keys := unsafe.Slice(keysPtr, n)
-		vals := unsafe.Slice(valsPtr, n)
-		var frees []func()
-		i := 0
-		for k, child := range in.mapV {
-			cs := C.CString(k)
-			keys[i] = cs
-			childVal, childFrees := buildYInput(child)
-			vals[i] = childVal
-			frees = append(frees, childFrees...)
-			// Capture cs explicitly to avoid loop-variable issues
-			// across Go versions.
-			csCopy := cs
-			frees = append(frees, func() { C.free(unsafe.Pointer(csCopy)) })
-			i++
-		}
-		frees = append(frees, func() {
-			C.free(unsafe.Pointer(keysPtr))
-			C.free(unsafe.Pointer(valsPtr))
-		})
-		return C.yinput_ymap(keysPtr, valsPtr, n), frees
-	case inputArray:
-		n := C.uint32_t(len(in.arrV))
-		if n == 0 {
-			return C.yinput_yarray(nil, 0), nil
-		}
-		valsPtr := (*C.YInput)(C.malloc(C.size_t(n) * C.size_t(unsafe.Sizeof(C.YInput{}))))
-		vals := unsafe.Slice(valsPtr, n)
-		var frees []func()
-		for i, item := range in.arrV {
-			childVal, childFrees := buildYInput(item)
-			vals[i] = childVal
-			frees = append(frees, childFrees...)
-		}
-		frees = append(frees, func() { C.free(unsafe.Pointer(valsPtr)) })
-		return C.yinput_yarray(valsPtr, n), frees
-	default:
-		// Unknown kind — return a JSON null so callers see something
-		// rather than panicking inside cgo.
-		return C.yinput_null(), nil
-	}
-}
 
-func runAll(fns []func()) {
-	for _, f := range fns {
-		f()
-	}
+		defer in.free(v, vLen)
+
+		return in.status("array_push", in.arrayPush,
+			uint64(in.handle), uint64(r), uint64(rLen), uint64(v), uint64(vLen), 0, 0)
+	})
 }

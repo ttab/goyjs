@@ -20,6 +20,10 @@ $(NODE_DEPS): testdata/node/package.json
 test: node-deps
 	go test ./...
 
+.PHONY: build
+build:
+	CGO_ENABLED=0 go build -o /dev/null ./...
+
 .PHONY: vet
 vet:
 	go vet ./...

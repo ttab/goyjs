@@ -1,0 +1,82 @@
+version: "2"
+linters:
+  enable:
+    - bodyclose
+    - copyloopvar
+    - dogsled
+    - dupl
+    - errorlint
+    - exhaustive
+    - gochecknoinits
+    - goconst
+    - gocritic
+    - godot
+    - godox
+    - gomoddirectives
+    - goprintffuncname
+    - gosec
+    - lll
+    - makezero
+    - misspell
+    - nakedret
+    - nestif
+    - nilnil
+    - nlreturn
+    - nolintlint
+    - predeclared
+    - revive
+    - staticcheck
+    - testpackage
+    - thelper
+    - unconvert
+    - unparam
+    - whitespace
+    - wrapcheck
+    - wsl_v5
+  settings:
+    goconst:
+      # A literal repeated across table-driven cases and fixtures is
+      # usually clearer inline than behind a name.
+      ignore-tests: true
+    godox:
+      keywords:
+        - FIXME
+        - BUG
+    gosec:
+      excludes:
+        # G115 flags every integer narrowing. The ABI is 32-bit - handles,
+        # pointers, lengths and status codes all cross as i32 or u32 -
+        # and the narrowing conversions in the binding are that
+        # boundary, each one bounds-checked where the value is not the
+        # module's own. Annotating them individually would say the
+        # same thing thirty times.
+        - G115
+    nestif:
+      min-complexity: 6
+    wrapcheck:
+      ignore-package-globs:
+        # internal/lib0 is this module's own codec, not a dependency;
+        # its truncation errors are the tree decoder's errors.
+        - github.com/ttab/goyjs/internal/*
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      # The tests are white-box on purpose: the tree codec, the
+      # instance plumbing and the awareness internals have no black-box
+      # surface to swap to, and the conformance harness lives in the
+      # package so it can reach them too.
+      - path: "_test\\.go$"
+        linters:
+          - testpackage
+formatters:
+  enable:
+    - gci
+    - gofumpt
+    - goimports
+  exclusions:
+    generated: lax

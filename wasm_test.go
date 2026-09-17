@@ -1,0 +1,520 @@
+package goyjs
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/ttab/goyjs/internal/lib0"
+)
+
+// TestMalformedUpdateIsAnError is the reason for the wasm build: input
+// that yrs cannot decode comes back as an error from the call, not as
+// a dead process. Whether yrs reports it (ApplyError) or panics on it
+// (TrapError) is yrs's business; both are errors here.
+func TestMalformedUpdateIsAnError(t *testing.T) {
+	garbage := [][]byte{
+		{0xff},
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		bytes.Repeat([]byte{0x7f}, 64),
+		{0x01, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00},
+	}
+
+	for _, encoding := range []string{"v1", "v2"} {
+		for i, update := range garbage {
+			d := New()
+
+			var err error
+			if encoding == "v1" {
+				err = d.ApplyUpdateV1(update)
+			} else {
+				err = d.ApplyUpdateV2(update)
+			}
+
+			if err == nil {
+				t.Errorf("%s garbage %d: applied without error", encoding, i)
+			}
+
+			var applyErr *ApplyError
+
+			var trapErr *TrapError
+
+			if !errors.As(err, &applyErr) && !errors.As(err, &trapErr) {
+				t.Errorf("%s garbage %d: error %v is neither ApplyError nor TrapError", encoding, i, err)
+			}
+
+			// A refused update leaves a usable document; a trap leaves
+			// one that must still close cleanly.
+			if applyErr != nil {
+				if sv := d.StateVectorV1(); len(sv) == 0 {
+					t.Errorf("%s garbage %d: state vector empty after a refused update", encoding, i)
+				}
+			}
+
+			d.Close()
+		}
+	}
+}
+
+// TestApplyErrorCarriesDecodeCode checks the ABI code and message
+// reach the caller for an update that does not decode.
+func TestApplyErrorCarriesDecodeCode(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	err := d.ApplyUpdateV1([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+
+	var applyErr *ApplyError
+	if !errors.As(err, &applyErr) {
+		t.Fatalf("error %v is not an ApplyError", err)
+	}
+
+	if applyErr.Code != codeDecode && applyErr.Code != codeApply {
+		t.Errorf("Code = %d, want DECODE (%d) or APPLY (%d)", applyErr.Code, codeDecode, codeApply)
+	}
+
+	if applyErr.Message == "" {
+		t.Error("Message is empty; the module's detail was lost")
+	}
+
+	if !strings.Contains(err.Error(), codeName(applyErr.Code)) {
+		t.Errorf("Error() = %q does not name the code", err.Error())
+	}
+}
+
+// TestAbsentRootReadsEmptyAndCreatesNothing: a root the document has
+// never seen reads as an empty container, and reading it does not
+// change the document.
+func TestAbsentRootReadsEmptyAndCreatesNothing(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	before := d.StateVectorV1()
+
+	m := d.Map("never")
+	a := d.Array("never-either")
+
+	if got := a.Len(); got != 0 {
+		t.Errorf("absent array Len() = %d, want 0", got)
+	}
+
+	txn := d.NewReadTxn()
+
+	if got := m.Len(txn); got != 0 {
+		t.Errorf("absent map Len = %d, want 0", got)
+	}
+
+	if _, ok := m.Get(txn, "x"); ok {
+		t.Error("absent map Get reported a value")
+	}
+
+	if _, ok := a.Get(txn, 0); ok {
+		t.Error("absent array Get reported a value")
+	}
+
+	m.ForEach(txn, func(string, Value) bool {
+		t.Error("absent map ForEach visited an entry")
+
+		return false
+	})
+
+	txn.Commit()
+
+	if after := d.StateVectorV1(); !bytes.Equal(before, after) {
+		t.Errorf("reading absent roots changed the state vector: %x -> %x", before, after)
+	}
+
+	if state := d.EncodeStateV1(); len(state) > 2 {
+		t.Errorf("reading absent roots produced content: %x", state)
+	}
+}
+
+// TestRootArrayLenInsideReadTxn: Array.Len takes no transaction, and a
+// root array's Len must read through the open ReadTxn rather than
+// deadlock on the document's mutex.
+func TestRootArrayLenInsideReadTxn(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	for _, v := range []string{"a", "b", "c"} {
+		if err := d.ArrayPushString("items", v); err != nil {
+			t.Fatalf("ArrayPushString: %v", err)
+		}
+	}
+
+	items := d.Array("items")
+
+	if got := items.Len(); got != 3 {
+		t.Errorf("Len() outside a txn = %d, want 3", got)
+	}
+
+	txn := d.NewReadTxn()
+	defer txn.Commit()
+
+	if got := items.Len(); got != 3 {
+		t.Errorf("Len() inside a txn = %d, want 3", got)
+	}
+
+	v, ok := items.Get(txn, 2)
+	if !ok || v.String() != "c" {
+		t.Errorf("Get(2) = %q, %v; want c, true", v.String(), ok)
+	}
+}
+
+// TestNestedHandlesOutliveTransaction: a Value is a snapshot, so a
+// nested Map obtained under one transaction is still readable after
+// the transaction is committed, and after the Doc is closed.
+func TestNestedHandlesOutliveTransaction(t *testing.T) {
+	d := New()
+
+	err := d.MapSet("doc", "data", MapValue(map[string]Input{
+		"slug": String("s"),
+		"tags": ArrayValue(String("x"), String("y")),
+	}))
+	if err != nil {
+		t.Fatalf("MapSet: %v", err)
+	}
+
+	txn := d.NewReadTxn()
+
+	data, ok := d.Map("doc").Get(txn, "data")
+	if !ok || data.Kind() != KindMap {
+		t.Fatalf("data: ok=%v kind=%d", ok, data.Kind())
+	}
+
+	txn.Commit()
+	d.Close()
+
+	nested := data.Map()
+
+	slug, _ := nested.Get(nil, "slug")
+	if slug.String() != "s" {
+		t.Errorf("slug after close = %q, want s", slug.String())
+	}
+
+	tags, _ := nested.Get(nil, "tags")
+	if tags.Array().Len() != 2 {
+		t.Errorf("tags len after close = %d, want 2", tags.Array().Len())
+	}
+}
+
+// TestEmptyNestedContainersAreNonNil: Value.Map and Value.Array return
+// a usable handle for an empty container, not nil.
+func TestEmptyNestedContainersAreNonNil(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	if err := d.MapSet("doc", "m", MapValue(nil)); err != nil {
+		t.Fatalf("MapSet map: %v", err)
+	}
+
+	if err := d.MapSet("doc", "a", ArrayValue()); err != nil {
+		t.Fatalf("MapSet array: %v", err)
+	}
+
+	txn := d.NewReadTxn()
+	defer txn.Commit()
+
+	root := d.Map("doc")
+
+	m, _ := root.Get(txn, "m")
+	if m.Kind() != KindMap || m.Map() == nil || m.Map().Len(txn) != 0 {
+		t.Errorf("empty nested map: kind=%d handle=%v", m.Kind(), m.Map())
+	}
+
+	a, _ := root.Get(txn, "a")
+	if a.Kind() != KindArray || a.Array() == nil || a.Array().Len() != 0 {
+		t.Errorf("empty nested array: kind=%d handle=%v", a.Kind(), a.Array())
+	}
+
+	if m.Array() != nil || a.Map() != nil {
+		t.Error("kind-mismatched accessor returned a handle")
+	}
+}
+
+// TestClosedDocPanicsClearly: the cgo binding dereferenced a nil C
+// pointer; this one says what happened.
+func TestClosedDocPanicsClearly(t *testing.T) {
+	d := New()
+	d.Close()
+	d.Close() // idempotent
+
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Errorf("%s on a closed Doc did not panic", name)
+
+				return
+			}
+
+			if !strings.Contains(strings.ToLower(errString(r)), "closed") {
+				t.Errorf("%s panic = %v, does not say the Doc is closed", name, r)
+			}
+		}()
+
+		fn()
+	}
+
+	assertPanics("StateVectorV1", func() { d.StateVectorV1() })
+	assertPanics("ClientID", func() { d.ClientID() })
+	assertPanics("NewReadTxn", func() { d.NewReadTxn() })
+	assertPanics("NewWriteTxn", func() { d.NewWriteTxn(nil) })
+	assertPanics("MapSetString", func() { _ = d.MapSetString("a", "b", "c") })
+	assertPanics("Map.Len", func() { d.Map("a").Len(nil) })
+}
+
+func errString(r any) string {
+	switch v := r.(type) {
+	case error:
+		return v.Error()
+	case string:
+		return v
+	default:
+		return ""
+	}
+}
+
+// TestClientIDRange: 0 generates, values up to 2^53-1 round-trip,
+// larger panics rather than reading back masked.
+func TestClientIDRange(t *testing.T) {
+	gen := NewWithClientID(0)
+	defer gen.Close()
+
+	if gen.ClientID() == 0 {
+		t.Error("NewWithClientID(0) did not generate an ID")
+	}
+
+	maxID := uint64(1<<53 - 1)
+
+	d := NewWithClientID(maxID)
+	defer d.Close()
+
+	if got := d.ClientID(); got != maxID {
+		t.Errorf("ClientID = %d, want %d", got, maxID)
+	}
+
+	defer func() {
+		if recover() == nil {
+			t.Error("NewWithClientID(2^53) did not panic")
+		}
+	}()
+
+	NewWithClientID(1 << 53)
+}
+
+// TestGeneratedClientIDsDiffer guards the random source: wazero's
+// default is deterministic and would hand every Doc the same ID.
+func TestGeneratedClientIDsDiffer(t *testing.T) {
+	seen := make(map[uint64]bool)
+
+	for i := 0; i < 16; i++ {
+		d := New()
+		id := d.ClientID()
+		d.Close()
+
+		if seen[id] {
+			t.Fatalf("two fresh Docs share client ID %d", id)
+		}
+
+		seen[id] = true
+	}
+}
+
+// TestManyDocsConcurrently: one instance per Doc means independent
+// documents never contend; this checks that under the race detector
+// and that closing returns each instance without disturbing others.
+func TestManyDocsConcurrently(t *testing.T) {
+	var wg sync.WaitGroup
+
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+
+		go func(g int) {
+			defer wg.Done()
+
+			for i := 0; i < 8; i++ {
+				d := New()
+
+				if err := d.MapSetString("doc", "k", "v"); err != nil {
+					t.Errorf("goroutine %d: MapSetString: %v", g, err)
+				}
+
+				if err := d.ArrayPushString("items", "x"); err != nil {
+					t.Errorf("goroutine %d: ArrayPushString: %v", g, err)
+				}
+
+				other := New()
+				if err := other.ApplyUpdateV1(d.EncodeStateV1()); err != nil {
+					t.Errorf("goroutine %d: apply: %v", g, err)
+				}
+
+				if other.Array("items").Len() != 1 {
+					t.Errorf("goroutine %d: array did not transfer", g)
+				}
+
+				other.Close()
+				d.Close()
+			}
+		}(g)
+	}
+
+	wg.Wait()
+}
+
+// TestSharedDocSerialises: goroutines sharing one Doc queue on its
+// mutex and every write lands.
+func TestSharedDocSerialises(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	var wg sync.WaitGroup
+
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for i := 0; i < 16; i++ {
+				if err := d.ArrayPushString("items", "x"); err != nil {
+					t.Errorf("ArrayPushString: %v", err)
+				}
+
+				_ = d.StateVectorV1()
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if got := d.Array("items").Len(); got != 128 {
+		t.Errorf("Len = %d, want 128", got)
+	}
+}
+
+// TestTreeDecoderScalars checks the Go decoder against hand-encoded
+// trees for the tags the Node helper cannot produce.
+func TestTreeDecoderScalars(t *testing.T) {
+	var e lib0.Encoder
+
+	// JSON_MAP with one entry per scalar tag, plus a nested JSON_ARRAY.
+	e.WriteBytes([]byte{tagJSONMap})
+	e.WriteVarUint(7)
+	e.WriteVarString("u")
+	e.WriteBytes([]byte{tagUndefined})
+	e.WriteVarString("n")
+	e.WriteBytes([]byte{tagNull})
+	e.WriteVarString("b")
+	e.WriteBytes([]byte{tagBool, 1})
+	e.WriteVarString("i")
+	e.WriteBytes([]byte{tagInt, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}) // -2
+	e.WriteVarString("f")
+	e.WriteBytes([]byte{tagFloat})
+
+	var fb [8]byte
+
+	binary.LittleEndian.PutUint64(fb[:], math.Float64bits(1.5))
+	e.WriteBytes(fb[:])
+	e.WriteVarString("y")
+	e.WriteBytes([]byte{tagBytes, 3, 1, 2, 3})
+	e.WriteVarString("l")
+	e.WriteBytes([]byte{tagJSONArray, 2, tagString})
+	e.WriteVarString("s")
+	e.WriteBytes([]byte{tagXMLFrag})
+
+	v, err := decodeTree(e.Bytes())
+	if err != nil {
+		t.Fatalf("decodeTree: %v", err)
+	}
+
+	if v.Kind() != KindJSONMap {
+		t.Fatalf("kind = %d, want KindJSONMap", v.Kind())
+	}
+
+	m := v.JSONMap()
+	if len(m) != 7 {
+		t.Fatalf("len = %d, want 7", len(m))
+	}
+
+	checks := []struct {
+		key  string
+		kind Kind
+		ok   func(Value) bool
+	}{
+		{"u", KindUndefined, func(Value) bool { return true }},
+		{"n", KindNull, func(Value) bool { return true }},
+		{"b", KindBool, func(v Value) bool { return v.Bool() }},
+		{"i", KindInt, func(v Value) bool { return v.Int() == -2 }},
+		{"f", KindFloat, func(v Value) bool { return v.Float() == 1.5 }},
+		{"y", KindBytes, func(v Value) bool { return bytes.Equal(v.Bytes(), []byte{1, 2, 3}) }},
+		{"l", KindJSONArray, func(v Value) bool {
+			l := v.JSONArray()
+
+			return len(l) == 2 && l[0].String() == "s" && l[1].Kind() == KindXMLFrag
+		}},
+	}
+
+	for _, c := range checks {
+		got := m[c.key]
+		if got.Kind() != c.kind {
+			t.Errorf("%s: kind = %d, want %d", c.key, got.Kind(), c.kind)
+
+			continue
+		}
+
+		if !c.ok(got) {
+			t.Errorf("%s: payload mismatch", c.key)
+		}
+	}
+
+	// Kind-guarded accessors return zero values for other kinds.
+	if v.String() != "" || v.Map() != nil || v.Array() != nil || v.JSONArray() != nil {
+		t.Error("accessors for other kinds returned payloads")
+	}
+}
+
+// TestTreeDecoderRejectsCorruption: a short or trailing buffer is an
+// error, and a huge count does not allocate before failing.
+func TestTreeDecoderRejectsCorruption(t *testing.T) {
+	cases := map[string][]byte{
+		"empty":         {},
+		"unknown tag":   {200},
+		"short int":     {tagInt, 1, 2},
+		"short string":  {tagString, 5, 'a'},
+		"trailing":      {tagNull, tagNull},
+		"huge count":    {tagArray, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+		"huge bytes":    {tagBytes, 0xff, 0xff, 0xff, 0xff, 0x0f, 1},
+		"varuint 65bit": {tagArray, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
+	}
+
+	for name, buf := range cases {
+		if _, err := decodeTree(buf); err == nil {
+			t.Errorf("%s: decoded without error", name)
+		}
+	}
+}
+
+// TestEncodeInputMatchesSpec pins the input encoding against
+// docs/abi.md by bytes, since the Rust decoder is the other half. The
+// zero Input is an empty string, as it has always been.
+func TestEncodeInputMatchesSpec(t *testing.T) {
+	got := encodeInput(ArrayValue(String("ab"), MapValue(map[string]Input{"k": String("")}), Input{}))
+
+	want := []byte{
+		tagArray, 3,
+		tagString, 2, 'a', 'b',
+		tagMap, 1, 1, 'k', tagString, 0,
+		tagString, 0,
+	}
+
+	if !bytes.Equal(got, want) {
+		t.Errorf("encodeInput = %x, want %x", got, want)
+	}
+}

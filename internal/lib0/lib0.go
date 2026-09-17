@@ -117,7 +117,6 @@ func (d *Decoder) ReadVarString() (string, error) {
 		return "", err
 	}
 
-	//nolint:gosec // overflow protected by the explicit end>len/end<pos check below.
 	end := d.pos + int(n)
 	if end > len(d.buf) || end < d.pos {
 		return "", ErrTruncated

@@ -13,9 +13,11 @@ never the module.
 ## Module shape
 
 - **Target** `wasm32-wasip1`, built as a cdylib, which makes it a WASI
-  *reactor*: the host instantiates it, calls the exported
-  `_initialize` once, and then calls exports for as long as it likes.
-  Under wazero that is `WithStartFunctions("_initialize")`.
+  *reactor*: the host instantiates it, calls `_initialize` once if the
+  module exports one, and then calls exports for as long as it likes.
+  Under wazero that is `WithStartFunctions("_initialize")`, which skips
+  the call when the export is absent - as it is in the current build,
+  whose crate has no constructors to run.
 - **Imports** are the handful of `wasi_snapshot_preview1` functions the
   Rust standard library needs: `random_get` (client ID and document
   GUID generation), `clock_time_get`, `environ_get`,
