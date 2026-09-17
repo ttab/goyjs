@@ -100,15 +100,25 @@ make test
 ```
 
 `conformance_test.go` spawns a long-running Node helper
-(`testdata/node/helper.mjs`) and drives it over newline-delimited JSON.
-Each test exchanges updates and state vectors between a real `yjs` Doc
-and a Go `Doc` and checks that content converges - maps, arrays,
-nested structures, v1 and v2 encoding, YText transport, concurrent
-edits, bulk updates. If `node_modules` is missing the conformance tests
-skip with a hint rather than fail; the tests in `doc_test.go`,
-`wasm_test.go` and the lib0 tests run regardless. `write_test.go`
-covers the write path against yjs: nested `Input` values applied on
-the Node side read back as the same `Y.Map` and `Y.Array` structure.
+(`testdata/node/helper.mjs`, node 20 or later) and drives it over
+newline-delimited JSON. Each test exchanges updates and state vectors
+between a real `yjs` Doc and a Go `Doc` and checks that content
+converges - maps, arrays, nested structures, v1 and v2 encoding, YText
+transport, concurrent edits, bulk updates. `write_test.go` covers the
+other direction: nested `Input` values written in Go and applied on the
+Node side read back as the same `Y.Map` and `Y.Array` structure.
+`awareness_test.go` runs the same way against `y-protocols/awareness`.
+
+This suite is what proves the wasm build wire-compatible, so the
+reference it runs against is pinned: `make node-deps` installs the
+versions in the committed `testdata/node/package-lock.json` - yjs
+13.6.21 and y-protocols 1.0.6 - and moving them is a deliberate change
+to what the binding is held to, not an install-time resolution.
+
+Nothing else needs node. If `node_modules` is missing the helper-driven
+tests skip with a hint rather than fail, and `doc_test.go`,
+`wasm_test.go` and the lib0 tests run regardless; `make build`, `make
+vet` and `make lint` never touch it.
 
 ## API sketch
 

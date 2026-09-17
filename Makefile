@@ -9,11 +9,15 @@ NODE_DEPS := testdata/node/node_modules
 wasm:
 	./scripts/build-wasm.sh
 
+# The conformance suite is only worth what its reference implementation
+# is pinned to, so the helper's dependencies come from the committed
+# lock file rather than from a fresh resolution. Nothing else needs
+# node: build, vet and lint do not depend on this target.
 .PHONY: node-deps
 node-deps: $(NODE_DEPS)
 
-$(NODE_DEPS): testdata/node/package.json
-	cd testdata/node && npm install
+$(NODE_DEPS): testdata/node/package.json testdata/node/package-lock.json
+	cd testdata/node && npm ci
 	@touch $@
 
 .PHONY: test

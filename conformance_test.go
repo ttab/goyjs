@@ -22,7 +22,8 @@ func TestMain(m *testing.M) {
 
 // requireHelper is called by every conformance test; it skips the test
 // (rather than failing) when the Node helper could not start, so that
-// `go test` without `npm install` still runs the cgo-only suite.
+// `go test` without `make node-deps` still runs the tests that need no
+// helper.
 func requireHelper(t *testing.T) *nodeHelper {
 	t.Helper()
 

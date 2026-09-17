@@ -35,9 +35,9 @@ type helperReply struct {
 
 var helper *nodeHelper
 
-// startHelper spawns the Node helper from goyjs/testdata/node/. The
-// helper module imports yjs from node_modules in the same directory, so
-// it requires `npm install` (or `make node-deps`) to have run.
+// startHelper spawns the Node helper from testdata/node/. The helper
+// module imports yjs from node_modules in the same directory, so it
+// requires `make node-deps` to have run.
 func startHelper() (*nodeHelper, error) {
 	cwd, err := filepath.Abs("testdata/node")
 	if err != nil {

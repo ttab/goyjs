@@ -7,7 +7,7 @@ import (
 
 // TestRoundTripEmpty verifies that a fresh Doc can encode and re-decode
 // its (empty) state. This is the smallest possible end-to-end exercise
-// of the cgo boundary: it does not depend on the Node helper.
+// of the wasm boundary: it does not depend on the Node helper.
 func TestRoundTripEmpty(t *testing.T) {
 	a := New()
 	defer a.Close()
@@ -35,7 +35,7 @@ func TestRoundTripEmpty(t *testing.T) {
 }
 
 // TestApplyEmptyUpdateRejected ensures we surface ErrEmptyUpdate rather
-// than passing a null pointer into yffi.
+// than handing the module an empty buffer to refuse.
 func TestApplyEmptyUpdateRejected(t *testing.T) {
 	d := New()
 	defer d.Close()
