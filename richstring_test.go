@@ -35,10 +35,10 @@ func TestRichStringText(t *testing.T) {
 	}
 
 	if body.Kind() != KindText {
-		t.Fatalf("body kind = %d, want KindText (%d)", body.Kind(), KindText)
+		t.Fatalf("body kind = %s, want %s", body.Kind(), KindText)
 	}
 
-	got, ok := body.RichString(txn)
+	got, ok := body.RichString()
 	if !ok {
 		t.Fatal("RichString reported no string form for KindText")
 	}
@@ -49,7 +49,7 @@ func TestRichStringText(t *testing.T) {
 
 	// A non-rich value reports no string form.
 	title, _ := root.Get(txn, "title")
-	if _, ok := title.RichString(txn); ok {
+	if _, ok := title.RichString(); ok {
 		t.Error("RichString reported a string form for KindString; want false")
 	}
 }

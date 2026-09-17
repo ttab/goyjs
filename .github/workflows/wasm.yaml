@@ -1,12 +1,27 @@
 # yrs.wasm is a committed build artifact. This workflow is where it
 # comes from: `publish` rebuilds it in the pinned image and commits the
-# result, and `check` rebuilds it on every push and fails if the
-# committed module is not what the committed source produces.
+# result, and `check` rebuilds it whenever an input changes and fails if
+# the committed module is not what the committed source produces.
 name: yrs.wasm
 
+# The check only has something to say when an input to the module
+# changed, so it is scoped to those paths: the crate, the build script,
+# and the module itself, which catches a yrs.wasm edited by hand rather
+# than built. workflow_dispatch takes no path filter, so publish stays
+# available on any commit.
 on:
   push:
+    paths:
+      - rust/**
+      - scripts/build-wasm.sh
+      - yrs.wasm
+      - .github/workflows/wasm.yaml
   pull_request:
+    paths:
+      - rust/**
+      - scripts/build-wasm.sh
+      - yrs.wasm
+      - .github/workflows/wasm.yaml
   workflow_dispatch:
 
 jobs:

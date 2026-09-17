@@ -11,6 +11,11 @@ import (
 	"github.com/ttab/goyjs/internal/lib0"
 )
 
+// jsonNull is how an awareness update spells "this client has no
+// state": the JSON literal, varstring-encoded like any other state.
+// y-protocols reads it as a removal.
+const jsonNull = "null"
+
 // Awareness is a participant in the Yjs awareness protocol. It tracks
 // ephemeral, per-client state (presence, cursors, selections, anything
 // JSON-shaped) keyed by 64-bit client ID, with a per-client monotonic
@@ -292,7 +297,7 @@ func (a *Awareness) ApplyUpdate(update []byte, origin any) error {
 
 		meta, hadMeta := a.metas[cid]
 		_, hadState := a.states[cid]
-		isNull := stateStr == "null"
+		isNull := stateStr == jsonNull
 		currClock := meta.clock
 
 		accept := clock > currClock || (clock == currClock && isNull && hadState)
@@ -405,7 +410,7 @@ func (a *Awareness) encodeLocked(clientIDs []uint64) []byte {
 		e.WriteVarUint(clock)
 
 		if state == nil {
-			e.WriteVarString("null")
+			e.WriteVarString(jsonNull)
 		} else {
 			e.WriteVarString(string(state))
 		}
@@ -457,7 +462,7 @@ func marshalAwarenessState(v any) (json.RawMessage, error) {
 }
 
 func isJSONNull(raw json.RawMessage) bool {
-	return string(raw) == "null"
+	return string(raw) == jsonNull
 }
 
 func cloneRaw(r json.RawMessage) json.RawMessage {

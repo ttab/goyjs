@@ -10,41 +10,14 @@ package goyjs
 // Every write is one call into the module, which opens and commits its
 // own yrs transaction around it and creates the root if the document
 // has not seen it. A missing root is therefore never an error here.
-
-// WriteTxn holds the document's mutex until Commit, so a sequence of
-// reads and writes by its holder sees no interleaving from other
-// goroutines. Nothing crosses to the module for it: each write method
-// opens and commits its own yrs transaction, and none of them takes a
-// WriteTxn, so a holder that calls one deadlocks on its own lock, as
-// under the cgo binding. The origin is recorded and unused.
-type WriteTxn struct {
-	doc    *Doc
-	origin []byte
-	open   bool
-}
-
-// NewWriteTxn opens a write transaction. Commit it (or pair with
-// defer) to release the document.
-func (d *Doc) NewWriteTxn(origin []byte) *WriteTxn {
-	d.txMu.Lock()
-
-	if d.inst == nil {
-		d.txMu.Unlock()
-		panic("goyjs: use of a closed Doc")
-	}
-
-	return &WriteTxn{doc: d, origin: append([]byte(nil), origin...), open: true}
-}
-
-// Commit releases the transaction. Safe to call more than once.
-func (t *WriteTxn) Commit() {
-	if !t.open {
-		return
-	}
-
-	t.open = false
-	t.doc.txMu.Unlock()
-}
+//
+// There is no write transaction to batch a sequence of them into one
+// yrs transaction, and no way to tag one with an origin. The cgo
+// binding exported a WriteTxn that did neither either - it was a mutex
+// scope no write method accepted - so nothing was lost in dropping it.
+// The module's write exports take origin bytes, so both can be added
+// without an ABI change: see docs/abi.md, "Notes on the write
+// exports".
 
 // MapSetString sets a key in the named root YMap to a string value.
 func (d *Doc) MapSetString(name, key, value string) error {

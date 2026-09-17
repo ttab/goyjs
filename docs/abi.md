@@ -37,10 +37,10 @@ never the module.
   is the whole reason the process survives what used to abort it under
   cgo.
 - **No transaction handles.** Every export opens the yrs transaction it
-  needs and commits it before returning. The Go binding's `ReadTxn` and
-  `WriteTxn` are its own mutex and, for reads, a cache; they are not
-  module state. That is what lets a read hold nothing across calls and a
-  trap leave nothing to clean up.
+  needs and commits it before returning. The Go binding's `ReadTxn` is
+  its own mutex and cache, not module state, and a write is a single
+  call that needs no scope at all. That is what lets a read hold
+  nothing across calls and a trap leave nothing to clean up.
 
 ## Calling conventions
 
@@ -120,8 +120,11 @@ the message.
 Notes on the write exports:
 
 - The **origin** bytes, when non-empty, become the yrs transaction's
-  origin. Nothing in the binding observes origins today; the parameter
-  exists so `NewWriteTxn(origin)` keeps its meaning.
+  origin. The binding always passes an empty one: no Go-side write API
+  takes an origin, and nothing observes one. The parameter is here so
+  that one can be added without an ABI change, which is why the cgo
+  binding's origin-taking `NewWriteTxn` could be dropped without
+  closing the door on it.
 - **Root creation** happens before the write transaction opens, because
   yrs needs the store to itself to create a root type. Creating a root
   writes nothing to the document: an update produced afterwards

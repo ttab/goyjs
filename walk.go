@@ -29,6 +29,50 @@ const (
 	KindWeak    // YWeakLink (opaque).
 )
 
+// String returns the constant's name without the Kind prefix, lower
+// cased: "map", "xml_elem", "json_array". A consumer's error messages
+// are the reason this exists - a bare Kind formats as an integer.
+func (k Kind) String() string {
+	switch k {
+	case KindUndefined:
+		return "undefined"
+	case KindNull:
+		return "null"
+	case KindBool:
+		return "bool"
+	case KindInt:
+		return "int"
+	case KindFloat:
+		return "float"
+	case KindString:
+		return "string"
+	case KindBytes:
+		return "bytes"
+	case KindJSONArray:
+		return "json_array"
+	case KindJSONMap:
+		return "json_map"
+	case KindArray:
+		return "array"
+	case KindMap:
+		return "map"
+	case KindText:
+		return "text"
+	case KindXMLElem:
+		return "xml_elem"
+	case KindXMLText:
+		return "xml_text"
+	case KindXMLFrag:
+		return "xml_frag"
+	case KindDoc:
+		return "doc"
+	case KindWeak:
+		return "weak"
+	}
+
+	return fmt.Sprintf("Kind(%d)", int(k))
+}
+
 // Value is one node of an exported document tree. It is a plain Go
 // value: scalars are copied, and a shared container (KindMap,
 // KindArray) carries its whole subtree, decoded, so the Map or Array
@@ -64,8 +108,10 @@ func (v Value) Int() int64 { return v.int }
 func (v Value) Float() float64 { return v.float }
 
 // String returns the string payload when Kind == KindString and ""
-// otherwise. It is not a fmt.Stringer rendering: a rich type's text
-// comes from RichString, and every other kind is "".
+// otherwise. It is an accessor, not a fmt.Stringer rendering: a rich
+// type's text comes from RichString, and every other kind is "". A
+// Value printed with %v or %s therefore shows nothing unless it holds
+// a string - print Kind alongside it, which formats as its name.
 func (v Value) String() string {
 	if v.kind != KindString {
 		return ""
@@ -122,10 +168,11 @@ func (v Value) Array() *Array {
 // YXmlElement its serialised XML. For every other kind - including
 // KindString, whose payload is String - it returns ("", false).
 //
-// The text was rendered by the module during the export that produced
-// the Value, so the transaction argument is not consulted; it stays
-// for uniformity with the other readers.
-func (v Value) RichString(_ *ReadTxn) (string, bool) {
+// It takes no transaction, unlike the readers on Map and Array: the
+// module rendered the text during the export that produced the Value,
+// so there is nothing left to read. The cgo binding, which fetched the
+// string per call, needed one.
+func (v Value) RichString() (string, bool) {
 	switch v.kind {
 	case KindText, KindXMLText, KindXMLElem:
 		return v.str, true
@@ -239,7 +286,7 @@ func (in *instance) exportRoot(kind rootKind, name string) Value {
 	}
 
 	if want := map[rootKind]Kind{rootMap: KindMap, rootArray: KindArray}[kind]; v.kind != want {
-		panic(fmt.Sprintf("goyjs: export of root %q returned kind %d, want %d", name, v.kind, want))
+		panic(fmt.Sprintf("goyjs: export of root %q returned kind %s, want %s", name, v.kind, want))
 	}
 
 	return v

@@ -33,11 +33,11 @@ import (
 //
 // Concurrent access is serialised internally: a wasm instance is
 // single-threaded, and the binding funnels every call through a mutex.
-// A ReadTxn or WriteTxn holds that mutex until it is committed, so
-// nothing else can touch the document while one is open.
+// A ReadTxn holds that mutex until it is committed, so nothing else
+// can touch the document while one is open.
 type Doc struct {
-	// txMu serialises calls into the instance. A ReadTxn or WriteTxn
-	// holds it for its lifetime.
+	// txMu serialises calls into the instance. A ReadTxn holds it for
+	// its lifetime.
 	txMu sync.Mutex
 
 	// reading is the open ReadTxn, if any. Reads that take no

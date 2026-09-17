@@ -265,7 +265,6 @@ func TestClosedDocPanicsClearly(t *testing.T) {
 	assertPanics("StateVectorV1", func() { d.StateVectorV1() })
 	assertPanics("ClientID", func() { d.ClientID() })
 	assertPanics("NewReadTxn", func() { d.NewReadTxn() })
-	assertPanics("NewWriteTxn", func() { d.NewWriteTxn(nil) })
 	assertPanics("MapSetString", func() { _ = d.MapSetString("a", "b", "c") })
 	assertPanics("Map.Len", func() { d.Map("a").Len(nil) })
 }
@@ -396,6 +395,34 @@ func TestSharedDocSerialises(t *testing.T) {
 
 	if got := d.Array("items").Len(); got != 128 {
 		t.Errorf("Len = %d, want 128", got)
+	}
+}
+
+// TestKindStringNamesEveryKind: a Kind added to the tree codec without
+// a name here would format as an integer in a consumer's error
+// message, which is what the method exists to prevent.
+func TestKindStringNamesEveryKind(t *testing.T) {
+	seen := make(map[string]Kind, int(KindWeak)+1)
+
+	for k := KindUndefined; k <= KindWeak; k++ {
+		name := k.String()
+
+		if name == "" || strings.HasPrefix(name, "Kind(") {
+			t.Errorf("Kind(%d) has no name, got %q", int(k), name)
+
+			continue
+		}
+
+		if prev, dup := seen[name]; dup {
+			t.Errorf("Kind(%d) and Kind(%d) both format as %q",
+				int(prev), int(k), name)
+		}
+
+		seen[name] = k
+	}
+
+	if got := Kind(99).String(); got != "Kind(99)" {
+		t.Errorf("unknown Kind formats as %q, want %q", got, "Kind(99)")
 	}
 }
 

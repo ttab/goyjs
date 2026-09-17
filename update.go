@@ -9,10 +9,17 @@ import (
 // module refuses an update: it does not decode, or it decodes but
 // cannot be integrated.
 type ApplyError struct {
-	// Code is the ABI status code: 3 (DECODE) when the bytes are not
-	// an update in the requested encoding, 4 (APPLY) when they are
-	// but cannot be integrated, 5 (OUT_OF_MEMORY) when the decoder
-	// could not allocate. See docs/abi.md §"Errors".
+	// Code is the module's status code for the failure: 3 (DECODE)
+	// when the bytes are not an update in the requested encoding, 4
+	// (APPLY) when they are but cannot be integrated, 5
+	// (OUT_OF_MEMORY) when the decoder could not allocate. See
+	// docs/abi.md, "Errors".
+	//
+	// It is there to be logged, not switched on. The numbers belong to
+	// the module ABI, which is private to this package and renumbers
+	// with it; Error() already names the code. Every value means the
+	// same thing to a caller - this update is not going in - so branch
+	// on the *ApplyError type, and on ErrEmptyUpdate.
 	Code int
 	// Message is yrs's account of the failure.
 	Message string
