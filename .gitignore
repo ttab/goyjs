@@ -1,0 +1,8 @@
+# Cargo output from a build run outside scripts/build-wasm.sh.
+/rust/target/
+
+# Node test helper
+/testdata/node/node_modules/
+
+# Go test binaries
+*.test

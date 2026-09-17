@@ -1,0 +1,467 @@
+package goyjs
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+// nodeHelper is a long-running yjs subprocess driven over newline-
+// delimited JSON. Tests share a single instance (booted by TestMain)
+// and each test calls newDoc to get its own document handle.
+type nodeHelper struct {
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Scanner
+
+	mu      sync.Mutex
+	nextID  atomic.Int64
+	pending map[int64]chan helperReply
+	stopped chan struct{}
+}
+
+type helperReply struct {
+	raw map[string]any
+	err error
+}
+
+var helper *nodeHelper
+
+// startHelper spawns the Node helper from goyjs/testdata/node/. The
+// helper module imports yjs from node_modules in the same directory, so
+// it requires `npm install` (or `make node-deps`) to have run.
+func startHelper() (*nodeHelper, error) {
+	cwd, err := filepath.Abs("testdata/node")
+	if err != nil {
+		return nil, fmt.Errorf("locate testdata/node: %w", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(cwd, "node_modules")); err != nil {
+		return nil, fmt.Errorf("testdata/node/node_modules missing; run `make node-deps`: %w", err)
+	}
+
+	cmd := exec.Command("node", "helper.mjs")
+	cmd.Dir = cwd
+	cmd.Stderr = os.Stderr
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdin pipe: %w", err)
+	}
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start node helper: %w", err)
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	// yjs updates can be reasonably large; raise the line buffer.
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+
+	h := &nodeHelper{
+		cmd:     cmd,
+		stdin:   stdin,
+		stdout:  scanner,
+		pending: make(map[int64]chan helperReply),
+		stopped: make(chan struct{}),
+	}
+	go h.readLoop()
+
+	return h, nil
+}
+
+func (h *nodeHelper) readLoop() {
+	defer close(h.stopped)
+
+	for h.stdout.Scan() {
+		line := h.stdout.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+
+		var msg map[string]any
+		if err := json.Unmarshal(line, &msg); err != nil {
+			fmt.Fprintf(os.Stderr, "helper: bad reply: %v: %s\n", err, line)
+
+			continue
+		}
+
+		idF, _ := msg["id"].(float64)
+		id := int64(idF)
+
+		h.mu.Lock()
+		ch, ok := h.pending[id]
+		delete(h.pending, id)
+		h.mu.Unlock()
+
+		if !ok {
+			fmt.Fprintf(os.Stderr, "helper: orphan reply: %s\n", line)
+
+			continue
+		}
+
+		ch <- helperReply{raw: msg}
+	}
+
+	if err := h.stdout.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "helper: stdout closed: %v\n", err)
+	}
+}
+
+func (h *nodeHelper) stop() {
+	_ = h.stdin.Close()
+	<-h.stopped
+	_ = h.cmd.Wait()
+}
+
+// call sends a command and awaits the reply. Returns the entire reply
+// map (caller decodes the fields it cares about) or an error if the
+// helper signaled ok=false.
+func (h *nodeHelper) call(t *testing.T, cmd string, args map[string]any) map[string]any {
+	t.Helper()
+
+	id := h.nextID.Add(1)
+
+	msg := map[string]any{"id": id, "cmd": cmd}
+	for k, v := range args {
+		msg[k] = v
+	}
+
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("helper: marshal %s: %v", cmd, err)
+	}
+
+	payload = append(payload, '\n')
+	ch := make(chan helperReply, 1)
+
+	h.mu.Lock()
+	h.pending[id] = ch
+	h.mu.Unlock()
+
+	if _, err := h.stdin.Write(payload); err != nil {
+		t.Fatalf("helper: write %s: %v", cmd, err)
+	}
+
+	reply := <-ch
+	if reply.err != nil {
+		t.Fatalf("helper: %s: %v", cmd, reply.err)
+	}
+
+	if ok, _ := reply.raw["ok"].(bool); !ok {
+		t.Fatalf("helper: %s: %v", cmd, reply.raw["error"])
+	}
+
+	return reply.raw
+}
+
+func (h *nodeHelper) newDoc(t *testing.T, clientID uint64) int {
+	t.Helper()
+
+	args := map[string]any{}
+	if clientID != 0 {
+		args["clientId"] = clientID
+	}
+
+	r := h.call(t, "newDoc", args)
+	id, _ := r["docId"].(float64)
+
+	return int(id)
+}
+
+func (h *nodeHelper) destroyDoc(t *testing.T, docID int) {
+	t.Helper()
+	h.call(t, "destroyDoc", map[string]any{"docId": docID})
+}
+
+func (h *nodeHelper) applyUpdateV1(t *testing.T, docID int, update []byte) {
+	t.Helper()
+	h.call(t, "applyUpdateV1", map[string]any{
+		"docId":  docID,
+		"update": base64.StdEncoding.EncodeToString(update),
+	})
+}
+
+func (h *nodeHelper) applyUpdateV2(t *testing.T, docID int, update []byte) {
+	t.Helper()
+	h.call(t, "applyUpdateV2", map[string]any{
+		"docId":  docID,
+		"update": base64.StdEncoding.EncodeToString(update),
+	})
+}
+
+func (h *nodeHelper) encodeStateV1(t *testing.T, docID int, sv []byte) []byte {
+	t.Helper()
+
+	args := map[string]any{"docId": docID}
+	if len(sv) > 0 {
+		args["sv"] = base64.StdEncoding.EncodeToString(sv)
+	}
+
+	r := h.call(t, "encodeStateV1", args)
+
+	b, err := base64.StdEncoding.DecodeString(r["update"].(string))
+	if err != nil {
+		t.Fatalf("decode update: %v", err)
+	}
+
+	return b
+}
+
+func (h *nodeHelper) encodeStateV2(t *testing.T, docID int, sv []byte) []byte {
+	t.Helper()
+
+	args := map[string]any{"docId": docID}
+	if len(sv) > 0 {
+		args["sv"] = base64.StdEncoding.EncodeToString(sv)
+	}
+
+	r := h.call(t, "encodeStateV2", args)
+
+	b, err := base64.StdEncoding.DecodeString(r["update"].(string))
+	if err != nil {
+		t.Fatalf("decode update: %v", err)
+	}
+
+	return b
+}
+
+func (h *nodeHelper) stateVectorV1(t *testing.T, docID int) []byte {
+	t.Helper()
+	r := h.call(t, "stateVectorV1", map[string]any{"docId": docID})
+
+	b, err := base64.StdEncoding.DecodeString(r["sv"].(string))
+	if err != nil {
+		t.Fatalf("decode sv: %v", err)
+	}
+
+	return b
+}
+
+func (h *nodeHelper) mapSetString(t *testing.T, docID int, root, key, value string) {
+	t.Helper()
+	h.call(t, "mapSetString", map[string]any{
+		"docId": docID, "root": root, "key": key, "value": value,
+	})
+}
+
+func (h *nodeHelper) mapSetJSON(t *testing.T, docID int, root, key string, value any) {
+	t.Helper()
+	h.call(t, "mapSetJSON", map[string]any{
+		"docId": docID, "root": root, "key": key, "value": value,
+	})
+}
+
+func (h *nodeHelper) arrayPushString(t *testing.T, docID int, root, value string) {
+	t.Helper()
+	h.call(t, "arrayPushString", map[string]any{
+		"docId": docID, "root": root, "value": value,
+	})
+}
+
+func (h *nodeHelper) arrayPushJSON(t *testing.T, docID int, root string, value any) {
+	t.Helper()
+	h.call(t, "arrayPushJSON", map[string]any{
+		"docId": docID, "root": root, "value": value,
+	})
+}
+
+func (h *nodeHelper) textInsert(t *testing.T, docID int, root string, index int, value string) {
+	t.Helper()
+	h.call(t, "textInsert", map[string]any{
+		"docId": docID, "root": root, "index": index, "value": value,
+	})
+}
+
+func (h *nodeHelper) mapSetText(t *testing.T, docID int, root, key, value string) {
+	t.Helper()
+	h.call(t, "mapSetText", map[string]any{
+		"docId": docID, "root": root, "key": key, "value": value,
+	})
+}
+
+func (h *nodeHelper) snapshotMap(t *testing.T, docID int, root string) map[string]any {
+	t.Helper()
+	r := h.call(t, "snapshotMap", map[string]any{"docId": docID, "root": root})
+	v, _ := r["value"].(map[string]any)
+
+	return v
+}
+
+func (h *nodeHelper) snapshotArray(t *testing.T, docID int, root string) []any {
+	t.Helper()
+	r := h.call(t, "snapshotArray", map[string]any{"docId": docID, "root": root})
+	v, _ := r["value"].([]any)
+
+	return v
+}
+
+// --- Awareness ---
+
+type nodeAwareness struct {
+	id       int
+	clientID uint64
+}
+
+func (h *nodeHelper) awarenessNew(t *testing.T, clientID uint64) nodeAwareness {
+	t.Helper()
+
+	args := map[string]any{}
+	if clientID != 0 {
+		args["clientId"] = clientID
+	}
+
+	r := h.call(t, "awarenessNew", args)
+	awF, _ := r["awId"].(float64)
+	cidF, _ := r["clientId"].(float64)
+
+	return nodeAwareness{id: int(awF), clientID: uint64(cidF)}
+}
+
+func (h *nodeHelper) awarenessDestroy(t *testing.T, aw nodeAwareness) {
+	t.Helper()
+	h.call(t, "awarenessDestroy", map[string]any{"awId": aw.id})
+}
+
+func (h *nodeHelper) awarenessSetLocalState(t *testing.T, aw nodeAwareness, state any) {
+	t.Helper()
+	h.call(t, "awarenessSetLocalState", map[string]any{
+		"awId":  aw.id,
+		"state": state,
+	})
+}
+
+func (h *nodeHelper) awarenessRemoveStates(t *testing.T, aw nodeAwareness, clientIDs []uint64) {
+	t.Helper()
+
+	cids := make([]uint64, len(clientIDs))
+	copy(cids, clientIDs)
+	h.call(t, "awarenessRemoveStates", map[string]any{
+		"awId":      aw.id,
+		"clientIds": cids,
+	})
+}
+
+func (h *nodeHelper) awarenessEncode(t *testing.T, aw nodeAwareness) []byte {
+	t.Helper()
+	r := h.call(t, "awarenessEncode", map[string]any{"awId": aw.id})
+
+	b, err := base64.StdEncoding.DecodeString(r["update"].(string))
+	if err != nil {
+		t.Fatalf("decode awareness update: %v", err)
+	}
+
+	return b
+}
+
+func (h *nodeHelper) awarenessEncodeUpdate(t *testing.T, aw nodeAwareness, clientIDs []uint64) []byte {
+	t.Helper()
+
+	cids := make([]uint64, len(clientIDs))
+	copy(cids, clientIDs)
+	r := h.call(t, "awarenessEncodeUpdate", map[string]any{
+		"awId":      aw.id,
+		"clientIds": cids,
+	})
+
+	b, err := base64.StdEncoding.DecodeString(r["update"].(string))
+	if err != nil {
+		t.Fatalf("decode awareness update: %v", err)
+	}
+
+	return b
+}
+
+func (h *nodeHelper) awarenessApplyUpdate(t *testing.T, aw nodeAwareness, update []byte) {
+	t.Helper()
+	h.call(t, "awarenessApplyUpdate", map[string]any{
+		"awId":   aw.id,
+		"update": base64.StdEncoding.EncodeToString(update),
+	})
+}
+
+// awarenessStates returns the Node-side state map keyed by clientID
+// as a Go uint64 → JSON-parsed any.
+func (h *nodeHelper) awarenessStates(t *testing.T, aw nodeAwareness) map[uint64]any {
+	t.Helper()
+	r := h.call(t, "awarenessStates", map[string]any{"awId": aw.id})
+	raw, _ := r["states"].(map[string]any)
+
+	out := make(map[uint64]any, len(raw))
+	for k, v := range raw {
+		cid := parseUint64(t, k)
+		out[cid] = v
+	}
+
+	return out
+}
+
+func (h *nodeHelper) awarenessMetaClock(t *testing.T, aw nodeAwareness, clientID uint64) (uint64, bool) {
+	t.Helper()
+	r := h.call(t, "awarenessMetaClock", map[string]any{
+		"awId":     aw.id,
+		"clientId": clientID,
+	})
+
+	exists, _ := r["exists"].(bool)
+	if !exists {
+		return 0, false
+	}
+
+	clockF, _ := r["clock"].(float64)
+
+	return uint64(clockF), true
+}
+
+func parseUint64(t *testing.T, s string) uint64 {
+	t.Helper()
+
+	var v uint64
+	if _, err := fmt.Sscan(s, &v); err != nil {
+		t.Fatalf("parse uint64 %q: %v", s, err)
+	}
+
+	return v
+}
+
+func (h *nodeHelper) snapshotText(t *testing.T, docID int, root string) string {
+	t.Helper()
+	r := h.call(t, "snapshotText", map[string]any{"docId": docID, "root": root})
+	v, _ := r["value"].(string)
+
+	return v
+}
+
+// jsonEqual compares two JSON-decoded values structurally. It is a thin
+// wrapper around encoding/json so that maps with different key order
+// still compare equal.
+func jsonEqual(a, b any) bool {
+	ab, _ := json.Marshal(a)
+
+	bb, _ := json.Marshal(b)
+	if string(ab) == string(bb) {
+		return true
+	}
+	// Re-decode both sides and compare canonicalized form to be robust
+	// against key ordering inside nested maps.
+	var av, bv any
+
+	_ = json.Unmarshal(ab, &av)
+	_ = json.Unmarshal(bb, &bv)
+	ab2, _ := json.Marshal(av)
+	bb2, _ := json.Marshal(bv)
+
+	return string(ab2) == string(bb2)
+}

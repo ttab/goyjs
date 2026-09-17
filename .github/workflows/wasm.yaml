@@ -1,0 +1,52 @@
+# yrs.wasm is a committed build artifact. This workflow is where it
+# comes from: `publish` rebuilds it in the pinned image and commits the
+# result, and `check` rebuilds it on every push and fails if the
+# committed module is not what the committed source produces.
+name: yrs.wasm
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: Committed module matches source
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build yrs.wasm
+        run: ./scripts/build-wasm.sh
+
+      - name: Compare with the committed module
+        run: |
+          git diff --exit-code --stat -- yrs.wasm
+          test -z "$(git status --porcelain -- yrs.wasm)"
+
+  publish:
+    name: Rebuild and commit yrs.wasm
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build yrs.wasm
+        run: ./scripts/build-wasm.sh
+
+      - name: Commit if changed
+        run: |
+          if git diff --quiet -- yrs.wasm; then
+            echo "yrs.wasm is already current"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add yrs.wasm
+          git commit -m "rebuild yrs.wasm from ${GITHUB_SHA::12}"
+          git push

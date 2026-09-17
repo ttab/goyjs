@@ -1,0 +1,33 @@
+SHELL := /usr/bin/env bash
+
+NODE_DEPS := testdata/node/node_modules
+
+# Rebuilds yrs.wasm from rust/ in the pinned Docker image. The committed
+# module is what the release workflow produces; this target exists for
+# iterating on the crate and yields the same bytes.
+.PHONY: wasm
+wasm:
+	./scripts/build-wasm.sh
+
+.PHONY: node-deps
+node-deps: $(NODE_DEPS)
+
+$(NODE_DEPS): testdata/node/package.json
+	cd testdata/node && npm install
+	@touch $@
+
+.PHONY: test
+test: node-deps
+	go test ./...
+
+.PHONY: vet
+vet:
+	go vet ./...
+
+.PHONY: lint
+lint:
+	golangci-lint run
+
+.PHONY: clean
+clean:
+	rm -rf rust/target $(NODE_DEPS)

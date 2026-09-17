@@ -1,0 +1,17 @@
+{
+  "name": "goyjs-conformance-helper",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Node-side test helper that drives a real yjs Doc for goyjs conformance tests.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node helper.mjs"
+  },
+  "dependencies": {
+    "y-protocols": "1.0.6",
+    "yjs": "13.6.21"
+  }
+}

@@ -1,0 +1,8 @@
+# Pins the compiler that produces yrs.wasm. The committed module must
+# be reproducible from the committed source, and a compiler upgrade
+# changes the output bytes, so the version moves here deliberately and
+# the module is rebuilt in the same commit.
+[toolchain]
+channel = "1.98.1"
+targets = ["wasm32-wasip1"]
+profile = "minimal"

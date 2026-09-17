@@ -1,0 +1,33 @@
+[package]
+name = "goyjs-yrs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "yrs compiled to wasm32-wasip1 behind a flat ABI for the goyjs Go binding."
+license = "MIT"
+
+[lib]
+name = "goyjs_yrs"
+crate-type = ["cdylib"]
+
+[features]
+# yrs's weak links, off as in yrs itself. With the feature off a weak
+# link reads as UNDEFINED; with it on, as WEAK.
+weak = ["yrs/weak"]
+
+[dependencies]
+# Pinned exactly: the module is a committed build artifact, and a
+# floating dependency would make two builds of the same commit differ.
+yrs = "=0.26.0"
+
+[profile.release]
+# A panic becomes a wasm trap that wazero hands back to Go as an error.
+# There is no unwinding across the ABI, so nothing is lost by aborting,
+# and the unwinder is a large fraction of the module otherwise.
+panic = "abort"
+# The module is embedded in every consumer's binary; size matters more
+# than the last few percent of throughput.
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
