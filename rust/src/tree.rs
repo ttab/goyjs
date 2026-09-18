@@ -23,13 +23,12 @@ use std::sync::Arc;
 use yrs::branch::Branch;
 use yrs::types::text::{Diff, YChange};
 use yrs::types::Attrs;
-use yrs::{
-    Any, Array, BranchID, GetString, Map, Out, ReadTxn, Text, Xml, XmlFragment, XmlOut, XmlTextRef,
-};
+use yrs::{Any, Array, BranchID, GetString, Map, Out, ReadTxn, Text, Xml, XmlFragment, XmlTextRef};
 
 use crate::error::{fail, Failure, INVALID_ARGUMENT};
 use crate::input::{DeltaOp, Input, NodeAttrs};
 use crate::ledger::Sequence;
+use crate::refs::xml_out;
 
 // Tags. The numbering follows goyjs.Kind so the Go decoder can convert
 // by cast, but that is a convenience, not a contract: the Go side
@@ -315,14 +314,6 @@ impl Encoder {
                 }
             }
         }
-    }
-}
-
-fn xml_out(node: XmlOut) -> Out {
-    match node {
-        XmlOut::Element(e) => Out::YXmlElement(e),
-        XmlOut::Fragment(f) => Out::YXmlFragment(f),
-        XmlOut::Text(t) => Out::YXmlText(t),
     }
 }
 

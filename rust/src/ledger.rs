@@ -20,6 +20,12 @@
 //! from the one yrs holds; the two then diverge for good with no error
 //! anywhere. The ledger refuses the index instead, as it refuses one
 //! past the end.
+//!
+//! Each position also records the shared type the document holds
+//! there, if any, so a removal can report which nested types it takes
+//! out of the document. A later op of the same batch addressing one
+//! of them by ref is refused as stale, as it would be had a peer
+//! deleted the type before the batch arrived.
 
 use yrs::branch::BranchPtr;
 use yrs::types::text::YChange;
@@ -28,6 +34,7 @@ use yrs::{Any, Array, ArrayRef, Out, ReadTxn, Text, TextRef, XmlFragment, XmlFra
 
 use crate::error::{fail, Failure, OUT_OF_RANGE};
 use crate::input::DeltaOp;
+use crate::refs;
 
 /// One position of a sequence target: a UTF-16 unit of a text, an
 /// element of an array, a child of an XML node.
@@ -36,9 +43,24 @@ struct Unit {
     /// The unit is the high half of a surrogate pair, so the boundary
     /// after it falls inside a character. Always false outside a text.
     high: bool,
+    /// The shared type the document holds at this position: an embed
+    /// in a text, an element of an array, a child of an XML node. None
+    /// for a text unit, a scalar, or anything the batch itself inserts,
+    /// which has no identity until it is integrated.
+    branch: Option<BranchPtr>,
 }
 
-const SINGLE: Unit = Unit { high: false };
+const SINGLE: Unit = Unit {
+    high: false,
+    branch: None,
+};
+
+fn holding(out: &Out) -> Unit {
+    Unit {
+        high: false,
+        branch: refs::out_branch(out),
+    }
+}
 
 /// A sequence target as the batch's earlier ops leave it.
 #[derive(Default)]
@@ -57,20 +79,24 @@ impl Sequence {
                 for diff in TextRef::from(branch).diff(txn, YChange::identity) {
                     match &diff.insert {
                         Out::Any(Any::String(s)) => seq.units.extend(units_of(s)),
-                        _ => seq.units.push(SINGLE),
+                        other => seq.units.push(holding(other)),
                     }
                 }
 
                 seq
             }
-            TypeRef::Array => Sequence::plain(ArrayRef::from(branch).len(txn)),
-            _ => Sequence::plain(XmlFragmentRef::from(branch).len(txn)),
-        }
-    }
-
-    fn plain(len: u32) -> Sequence {
-        Sequence {
-            units: vec![SINGLE; len as usize],
+            TypeRef::Array => Sequence {
+                units: ArrayRef::from(branch)
+                    .iter(txn)
+                    .map(|out| holding(&out))
+                    .collect(),
+            },
+            _ => Sequence {
+                units: XmlFragmentRef::from(branch)
+                    .children(txn)
+                    .map(|child| holding(&refs::xml_out(child)))
+                    .collect(),
+            },
         }
     }
 
@@ -148,12 +174,17 @@ impl Sequence {
         self.units.push(SINGLE);
     }
 
-    /// Records the removal of `n` units from `index`.
-    pub fn remove(&mut self, what: &str, index: u64, n: u64) -> Result<(), Failure> {
+    /// Records the removal of `n` units from `index` and returns the
+    /// shared types the document holds in that range, which the
+    /// removal takes out of the document.
+    pub fn remove(&mut self, what: &str, index: u64, n: u64) -> Result<Vec<BranchPtr>, Failure> {
         let (start, end) = self.span(what, index, n)?;
-        self.units.drain(start..end);
 
-        Ok(())
+        Ok(self
+            .units
+            .drain(start..end)
+            .filter_map(|u| u.branch)
+            .collect())
     }
 
     /// Checks a range that is formatted and otherwise left alone.
@@ -167,9 +198,11 @@ impl Sequence {
     /// delete that runs past the end, or lands inside a surrogate pair,
     /// is refused: yrs would panic in `remove` and stop short in
     /// `insert_format`, and an index past the end is a stale view the
-    /// caller has to re-read.
-    pub fn apply_delta(&mut self, ops: &[DeltaOp]) -> Result<(), Failure> {
+    /// caller has to re-read. Returns the shared types the deletes take
+    /// out of the document.
+    pub fn apply_delta(&mut self, ops: &[DeltaOp]) -> Result<Vec<BranchPtr>, Failure> {
         let mut cursor: u64 = 0;
+        let mut removed: Vec<BranchPtr> = Vec::new();
 
         for (i, op) in ops.iter().enumerate() {
             let what = format!("delta op {i}");
@@ -189,12 +222,12 @@ impl Sequence {
                     cursor += n;
                 }
                 DeltaOp::Delete(n) => {
-                    self.remove(&format!("{what} deleting"), cursor, u64::from(*n))?;
+                    removed.extend(self.remove(&format!("{what} deleting"), cursor, u64::from(*n))?);
                 }
             }
         }
 
-        Ok(())
+        Ok(removed)
     }
 }
 
@@ -210,6 +243,7 @@ fn splits_pair(what: &str, index: u64) -> Failure {
 fn units_of(s: &str) -> impl Iterator<Item = Unit> + '_ {
     s.encode_utf16().map(|u| Unit {
         high: (0xD800..=0xDBFF).contains(&u),
+        branch: None,
     })
 }
 

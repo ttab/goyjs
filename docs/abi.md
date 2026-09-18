@@ -89,7 +89,7 @@ larger crosses through linear memory:
 | 3 | `DECODE` | An update or state vector is not one. The message carries the yrs decoder's detail. |
 | 4 | `APPLY` | The update decoded but could not be integrated. The document's state is unspecified afterwards, as it is with yrs itself. |
 | 5 | `OUT_OF_MEMORY` | The decoder could not allocate. `mem_alloc` signals its own failure by returning 0 and does not set a code. |
-| 6 | `STALE_REF` | A ref names an item the document does not hold, that is not a shared type, or that has been deleted. |
+| 6 | `STALE_REF` | A ref names an item the document does not hold, that is not a shared type, or that has been deleted - by a peer, or by an earlier op of the same batch. |
 | 7 | `OUT_OF_RANGE` | An index or length falls outside the target's current length, or an index falls between the two UTF-16 units of a surrogate pair. |
 
 `STALE_REF` and `OUT_OF_RANGE` are separate because a caller must tell
@@ -429,7 +429,15 @@ Validation is stricter than yjs at the edges, on purpose:
   an index; one that does is a stale view or a bug, which is what
   `OUT_OF_RANGE` means.
 - A ref to a deleted type is `STALE_REF`, where yjs accepts the write
-  and shows nothing for it.
+  and shows nothing for it. So is a ref to a type an earlier op **of
+  the same batch** removes - the value a `MAP_SET` or `MAP_DELETE`
+  replaces, the value an `ATTR_SET` or `ATTR_REMOVE` replaces, a
+  shared type inside a range an `ARRAY_DELETE`, `XML_DELETE`,
+  `TEXT_DELETE` or a delta's delete covers - and to anything nested
+  under one. A ref resolves against the document as it is before the
+  batch, so the validator follows what the ops remove; the refusal
+  names the removing op. The order the ops are recorded in decides: an
+  op recorded before the removal is applied.
 - An op applied to a type of the wrong kind - a text op on a map, a
   child op on a text - is `INVALID_ARGUMENT`; refs never change kind,
   so this is a caller bug.

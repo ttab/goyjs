@@ -1120,3 +1120,99 @@ func TestNoTransactionReadsQueueBehindCommit(t *testing.T) {
 		t.Errorf("Len = %d, want %d", got, scopes)
 	}
 }
+
+// TestRemovalEarlierInScopeIsStale: a node that an earlier op of the
+// same scope takes out of the document - the value of a key the scope
+// re-sets or deletes, an embed inside a range it deletes, anything
+// nested under either - is ErrStaleNode for a later op, and the scope
+// changes nothing. The refs a scope writes through resolve against the
+// document as it was when the scope opened, so this is the case a
+// peer's deletion cannot cover. The order the ops are recorded in
+// decides: writing into the node and then replacing its key is applied.
+func TestRemovalEarlierInScopeIsStale(t *testing.T) {
+	h := requireHelper(t)
+	d, _, peer := seedBody(t, h)
+
+	before := d.StateVectorV1()
+
+	txn := d.NewReadTxn()
+	body, v := bodyNode(t, d, txn)
+	heading := v.Delta()[0].Embed.Node()
+	paragraph := v.Delta()[1].Embed.Node()
+	link := v.Delta()[1].Embed.Delta()[1].Embed.Node()
+
+	txn.Commit()
+
+	lede := d.Map("document")
+
+	cases := []struct {
+		name string
+		op   func(w *WriteTxn)
+	}{
+		{"replace the key, then write into its old value", func(w *WriteTxn) {
+			lede.Set(w, "lede", String("plain"))
+			heading.Insert(w, 0, "x")
+		}},
+		{"delete the key, then delete from its old value", func(w *WriteTxn) {
+			lede.Delete(w, "lede")
+			heading.Delete(w, 0, 3)
+		}},
+		{"delete the embed, then write into it", func(w *WriteTxn) {
+			body.Delete(w, 1, 1)
+			paragraph.SetAttribute(w, "id", String("x"))
+		}},
+		{"delete the embed, then write into a node nested in it", func(w *WriteTxn) {
+			body.Delete(w, 1, 1)
+			link.Insert(w, 0, "x")
+		}},
+		{"delete through a delta, then write into the embed", func(w *WriteTxn) {
+			body.ApplyDelta(w, Delta{Retain(1, nil), Delete(1)})
+			paragraph.Insert(w, 0, "x")
+		}},
+	}
+
+	for _, c := range cases {
+		err := d.Write(func(w *WriteTxn) error {
+			c.op(w)
+
+			return nil
+		})
+
+		var werr *WriteError
+		if !errors.As(err, &werr) || !errors.Is(err, ErrStaleNode) || werr.Index != 1 {
+			t.Errorf("%s: err=%v, want ErrStaleNode at op 1", c.name, err)
+		}
+
+		// The Doc is alive and unchanged.
+		if after := d.StateVectorV1(); !bytes.Equal(before, after) {
+			t.Errorf("%s changed the document: %x -> %x", c.name, before, after)
+		}
+	}
+
+	err := d.Write(func(w *WriteTxn) error {
+		heading.Insert(w, 0, "x")
+		lede.Set(w, "lede", String("plain"))
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("write then replace: %v", err)
+	}
+
+	syncToNode(t, h, d, peer)
+
+	if got := h.snapshotMap(t, peer, "document")["lede"]; got != "plain" {
+		t.Errorf("peer reads lede = %v, want the replacement string", got)
+	}
+
+	txn = d.NewReadTxn()
+	defer txn.Commit()
+
+	if got, ok := lede.Get(txn, "lede"); !ok || got.String() != "plain" {
+		t.Errorf("Go reads lede = %v %v, want the replacement string", got.Kind(), got.String())
+	}
+
+	if _, ok := heading.Value(txn); ok {
+		t.Error("the heading still reads after its key was replaced")
+	}
+}

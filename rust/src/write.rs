@@ -25,21 +25,31 @@
 //! past the end is: yrs would place the edit on a character boundary
 //! but count it where the caller said, and the update would describe
 //! a document no yjs peer reconstructs the same way.
+//!
+//! The validation also follows what the ops remove. A map set or
+//! delete takes out the shared type the key held, an attribute set or
+//! remove the one the attribute held, a range delete every shared type
+//! in the range - each with everything nested under it. A later op of
+//! the same batch whose target is among them is refused as stale, as
+//! it would be had a peer deleted the type first: yrs would otherwise
+//! integrate the write into a deleted type, where no peer can see it,
+//! or panic removing from one.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use yrs::branch::{Branch, BranchPtr};
+use yrs::types::text::YChange;
 use yrs::types::{Attrs, TypeRef};
 use yrs::{
-    Array, ArrayRef, Doc, Map, MapRef, Text, TextRef, Transact, TransactionMut, Xml, XmlElementRef,
-    XmlFragment, XmlFragmentRef, XmlTextRef,
+    Array, ArrayRef, Doc, Map, MapRef, ReadTxn, Text, TextRef, Transact, TransactionMut, Xml,
+    XmlElementRef, XmlFragment, XmlFragmentRef, XmlTextRef,
 };
 
-use crate::error::{fail, Failure, INVALID_ARGUMENT};
+use crate::error::{fail, Failure, INVALID_ARGUMENT, STALE_REF};
 use crate::input::{DeltaOp, Input};
 use crate::ledger::Sequence;
-use crate::refs;
+use crate::refs::{self, branch_of, out_branch};
 use crate::tree::{self, Decoder};
 
 /// Root kind: a YMap.
@@ -396,29 +406,31 @@ fn root(doc: &Doc, kind: u8, name: &str) -> BranchPtr {
     }
 }
 
-/// The branch behind a typed ref. Spelled out because the text and XML
-/// refs have more than one `AsRef` impl.
-fn branch_of<R: AsRef<Branch>>(r: &R) -> BranchPtr {
-    let branch: &Branch = r.as_ref();
-
-    BranchPtr::from(branch)
+/// A branch's address, the key the ledger and the removed set use: a
+/// root and a ref can never name the same type, and two refs to one
+/// type share it.
+fn key_of(branch: BranchPtr) -> usize {
+    std::ptr::from_ref::<Branch>(&*branch) as usize
 }
 
-/// Advances the ledger by one op, refusing any index or length the
-/// target's current sequence cannot honour.
-fn check(action: &Action, seq: &mut Sequence) -> Result<(), Failure> {
+/// Advances the ledger by one sequence op, refusing any index or
+/// length the target's current sequence cannot honour, and returns the
+/// shared types the op takes out of the document.
+fn check(action: &Action, seq: &mut Sequence) -> Result<Vec<BranchPtr>, Failure> {
+    let kept = |r: Result<(), Failure>| r.map(|()| Vec::new());
+
     match action {
         Action::MapSet { .. }
         | Action::MapDelete { .. }
         | Action::AttrSet { .. }
-        | Action::AttrRemove { .. } => Ok(()),
+        | Action::AttrRemove { .. } => Ok(Vec::new()),
         Action::ArrayInsert { index, .. } | Action::XmlInsert { index, .. } => {
-            seq.insert_one("insert", u64::from(*index))
+            kept(seq.insert_one("insert", u64::from(*index)))
         }
         Action::ArrayPush { .. } | Action::XmlPush { .. } => {
             seq.push_one();
 
-            Ok(())
+            Ok(Vec::new())
         }
         Action::ArrayDelete { index, n }
         | Action::XmlDelete { index, n }
@@ -426,13 +438,103 @@ fn check(action: &Action, seq: &mut Sequence) -> Result<(), Failure> {
             seq.remove("delete", u64::from(*index), u64::from(*n))
         }
         Action::TextInsert { index, text, .. } => {
-            seq.insert_str("insert", u64::from(*index), text)
+            kept(seq.insert_str("insert", u64::from(*index), text))
         }
-        Action::TextInsertEmbed { index, .. } => seq.insert_one("insert", u64::from(*index)),
+        Action::TextInsertEmbed { index, .. } => {
+            kept(seq.insert_one("insert", u64::from(*index)))
+        }
         Action::TextFormat { index, n, .. } => {
-            seq.format("format", u64::from(*index), u64::from(*n))
+            kept(seq.format("format", u64::from(*index), u64::from(*n)))
         }
         Action::TextApplyDelta { delta } => seq.apply_delta(delta),
+    }
+}
+
+/// The shared type a keyed op replaces or removes: the value the key
+/// or attribute holds before the batch, when it is a shared type.
+fn replaced<T: ReadTxn>(txn: &T, branch: BranchPtr, action: &Action) -> Option<BranchPtr> {
+    let held = match action {
+        Action::MapSet { key, .. } | Action::MapDelete { key } => {
+            MapRef::from(branch).get(txn, key)
+        }
+        // Attributes live in the branch map for every node kind; the
+        // XML text wrapper reads them for all three.
+        Action::AttrSet { key, .. } | Action::AttrRemove { key } => {
+            XmlTextRef::from(branch).get_attribute(txn, key)
+        }
+        _ => None,
+    };
+
+    out_branch(&held?)
+}
+
+/// The shared types directly under a branch: a map's and an array's
+/// shared values, a text's embedded types and attribute values, an XML
+/// node's children and attribute values.
+fn nested_in<T: ReadTxn>(txn: &T, branch: BranchPtr) -> Vec<BranchPtr> {
+    let mut found: Vec<BranchPtr> = Vec::new();
+
+    let attributes = |found: &mut Vec<BranchPtr>| {
+        found.extend(
+            XmlTextRef::from(branch)
+                .attributes(txn)
+                .filter_map(|(_, v)| out_branch(&v)),
+        );
+    };
+
+    let children = |found: &mut Vec<BranchPtr>| {
+        found.extend(
+            XmlFragmentRef::from(branch)
+                .children(txn)
+                .filter_map(|c| out_branch(&refs::xml_out(c))),
+        );
+    };
+
+    match branch.type_ref() {
+        TypeRef::Map => found.extend(
+            MapRef::from(branch)
+                .iter(txn)
+                .filter_map(|(_, v)| out_branch(&v)),
+        ),
+        TypeRef::Array => found.extend(ArrayRef::from(branch).iter(txn).filter_map(|v| out_branch(&v))),
+        TypeRef::Text | TypeRef::XmlText => {
+            found.extend(
+                TextRef::from(branch)
+                    .diff(txn, YChange::identity)
+                    .iter()
+                    .filter_map(|d| out_branch(&d.insert)),
+            );
+            attributes(&mut found);
+        }
+        TypeRef::XmlElement(_) => {
+            children(&mut found);
+            attributes(&mut found);
+        }
+        TypeRef::XmlFragment => children(&mut found),
+        _ => {}
+    }
+
+    found
+}
+
+/// Records that op `by` takes `branch` and everything nested under it
+/// out of the document. Iterative, so a deep subtree costs heap, not
+/// stack.
+fn mark_removed<T: ReadTxn>(
+    txn: &T,
+    branch: BranchPtr,
+    by: usize,
+    removed: &mut HashMap<usize, usize>,
+) {
+    let mut pending = vec![branch];
+
+    while let Some(b) = pending.pop() {
+        if removed.contains_key(&key_of(b)) {
+            continue;
+        }
+
+        removed.insert(key_of(b), by);
+        pending.extend(nested_in(txn, b));
     }
 }
 
@@ -462,8 +564,25 @@ pub fn apply(doc: &Doc, ops: Vec<Op>, origin: &[u8]) -> Result<(), Failure> {
 
         let mut ledger: HashMap<usize, Sequence> = HashMap::new();
 
+        // Shared types an earlier op takes out of the document, with
+        // the index of the op that does. A ref resolves against the
+        // document as it is before the batch, so this is the only way
+        // a target the batch itself removes is found.
+        let mut removed: HashMap<usize, usize> = HashMap::new();
+
         for (i, (branch, action)) in resolved.iter().enumerate() {
             let branch = branch.expect("every target is resolved by now");
+
+            if let Some(by) = removed.get(&key_of(branch)) {
+                return Err(fail(
+                    STALE_REF,
+                    format!(
+                        "{} addresses a shared type that op {by} of the same batch removes",
+                        action.name()
+                    ),
+                )
+                .at(i));
+            }
 
             if !accepts(action.family(), branch.type_ref()) {
                 return Err(fail(
@@ -477,23 +596,26 @@ pub fn apply(doc: &Doc, ops: Vec<Op>, origin: &[u8]) -> Result<(), Failure> {
                 .at(i));
             }
 
-            if matches!(action.family(), Family::Map | Family::Node) {
-                continue;
+            let taken: Vec<BranchPtr> = if matches!(action.family(), Family::Map | Family::Node) {
+                replaced(&txn, branch, action).into_iter().collect()
+            } else {
+                let seq = ledger
+                    .entry(key_of(branch))
+                    .or_insert_with(|| Sequence::of(&txn, branch));
+
+                check(action, seq).map_err(|e| e.at(i))?
+            };
+
+            for b in taken {
+                mark_removed(&txn, b, i, &mut removed);
             }
-
-            // Keyed by the branch's address: a root and a ref can never
-            // name the same type, and two refs to one type share it.
-            let key = std::ptr::from_ref::<Branch>(&*branch) as usize;
-            let seq = ledger
-                .entry(key)
-                .or_insert_with(|| Sequence::of(&txn, branch));
-
-            check(action, seq).map_err(|e| e.at(i))?;
         }
     }
 
-    // Phase 3: one transaction. Nothing below can be refused; a panic
-    // here is a trap and the instance is discarded.
+    // Phase 3: one transaction. Nothing below can be refused: every
+    // target is live and of the right kind, every index fits the
+    // sequence its predecessors leave, and a panic here is a yrs bug
+    // that traps the instance, which is then discarded.
     let mut txn = if origin.is_empty() {
         doc.transact_mut()
     } else {

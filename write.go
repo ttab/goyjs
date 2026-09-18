@@ -49,10 +49,13 @@ const (
 )
 
 // ErrStaleNode is the error a WriteError matches with errors.Is when a
-// nested node the scope wrote to is gone: deleted by a peer, or
-// replaced by a lost concurrent create. It is a normal outcome of
-// concurrent editing, and the response is to re-read the parent and
-// derive the edit again. The document is unchanged.
+// nested node the scope wrote to is gone: deleted by a peer, replaced
+// by a lost concurrent create, or removed by an earlier op of the same
+// scope - the value of a key the scope re-set or deleted, an embed
+// inside a range it deleted, or anything nested under either. The
+// first two are a normal outcome of concurrent editing, and the
+// response is to re-read the parent and derive the edit again; the
+// third is the scope's own ordering. The document is unchanged.
 var ErrStaleNode = errors.New("goyjs: node is gone")
 
 // ErrOutOfRange is the error a WriteError matches with errors.Is when

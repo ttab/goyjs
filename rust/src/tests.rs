@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use yrs::types::text::YChange;
-use yrs::{Any, GetString, Map, Out, ReadTxn, Text, Transact, Xml, XmlFragment};
+use yrs::{Any, Array, GetString, Map, Out, ReadTxn, Text, Transact, Xml, XmlFragment};
 
 use crate::error::{Failure, INVALID_ARGUMENT, OUT_OF_RANGE, STALE_REF};
 use crate::tree::{self, Encoder};
@@ -922,4 +922,162 @@ fn indices_inside_a_surrogate_pair_are_refused() {
     let txn = doc.transact();
     assert_eq!(text.get_string(&txn), "😀Xabc");
     assert_eq!(text.len(&txn), 6);
+}
+
+/// The item ID of a nested shared type.
+fn nested_id(out: &Out) -> (u64, u32) {
+    let branch = refs::out_branch(out).expect("a shared type");
+    let yrs::BranchID::Nested(id) = branch.id() else {
+        panic!("nested type has no item ID");
+    };
+
+    (id.client.get(), id.clock)
+}
+
+#[test]
+fn a_target_removed_earlier_in_the_batch_is_stale() {
+    let doc = new_doc(1);
+
+    // document.body = XML_TEXT{meta: MAP{}}[embed XML_TEXT{id: "b1"}["Hej"], "x"]
+    // list = ARRAY[MAP{}]
+    let mut b = Batch::new();
+    let enc = b.root(write::MAP_SET, write::ROOT_MAP, "document");
+    enc.str("body");
+    enc.tag(tree::XML_TEXT);
+    enc.tag(tree::REF_ROOT);
+    enc.str("");
+    enc.varuint(0);
+    enc.varuint(1); // node attributes
+    enc.str("meta");
+    enc.tag(tree::MAP);
+    enc.tag(tree::REF_ROOT);
+    enc.varuint(0);
+    enc.varuint(2); // delta
+    enc.tag(tree::OP_EMBED);
+    enc.tag(tree::XML_TEXT);
+    enc.tag(tree::REF_ROOT);
+    enc.str("");
+    enc.varuint(0);
+    enc.varuint(1);
+    enc.str("id");
+    string(enc, "b1");
+    enc.varuint(1);
+    enc.tag(tree::OP_TEXT);
+    enc.str("Hej");
+    no_attrs(enc);
+    no_attrs(enc);
+    enc.tag(tree::OP_TEXT);
+    enc.str("x");
+    no_attrs(enc);
+    let enc = b.root(write::ARRAY_PUSH, write::ROOT_ARRAY, "list");
+    enc.tag(tree::MAP);
+    enc.tag(tree::REF_ROOT);
+    enc.varuint(0);
+    b.apply(&doc).unwrap();
+
+    let map = doc.get_or_insert_map("document");
+    let list = doc.get_or_insert_array("list");
+    let (body, block, meta, elem) = {
+        let txn = doc.transact();
+        let body_out = map.get(&txn, "body").expect("body");
+        let Out::YXmlText(body_ref) = &body_out else {
+            panic!("body is not a YXmlText");
+        };
+        let block = nested_id(&body_ref.diff(&txn, YChange::identity)[0].insert);
+        let meta = nested_id(&body_ref.get_attribute(&txn, "meta").expect("meta"));
+        let elem = nested_id(&list.get(&txn, 0).expect("element"));
+
+        (nested_id(&body_out), block, meta, elem)
+    };
+    let before = state(&doc);
+
+    let stale = |b: Batch, what: &str| {
+        let err = b.apply(&doc).unwrap_err();
+        assert_eq!(err.code, STALE_REF, "{what}: {}", err.message);
+        assert_eq!(err.index, 1, "{what}");
+        assert!(err.message.contains("op 0"), "{what}: {}", err.message);
+        assert_eq!(state(&doc), before, "{what} changed the document");
+    };
+
+    // The key is replaced, then its old value written into.
+    let mut b = Batch::new();
+    let enc = b.root(write::MAP_SET, write::ROOT_MAP, "document");
+    enc.str("body");
+    string(enc, "plain");
+    text_insert(b.by_ref(write::TEXT_INSERT, body.0, body.1), 0, "X", false);
+    stale(b, "map set then insert");
+
+    // The key is deleted, then its old value deleted from: yrs would
+    // panic removing from a deleted type.
+    let mut b = Batch::new();
+    b.root(write::MAP_DELETE, write::ROOT_MAP, "document")
+        .str("body");
+    let enc = b.by_ref(write::TEXT_DELETE, body.0, body.1);
+    enc.varuint(0);
+    enc.varuint(2);
+    stale(b, "map delete then delete");
+
+    // The embed is deleted, then written into.
+    let mut b = Batch::new();
+    let enc = b.by_ref(write::TEXT_DELETE, body.0, body.1);
+    enc.varuint(0);
+    enc.varuint(1);
+    let enc = b.by_ref(write::ATTR_SET, block.0, block.1);
+    enc.str("id");
+    string(enc, "b2");
+    stale(b, "embed deleted then attribute set");
+
+    // The same through a delta's delete.
+    let mut b = Batch::new();
+    let enc = b.by_ref(write::TEXT_APPLY_DELTA, body.0, body.1);
+    enc.varuint(1);
+    enc.tag(tree::OP_DELETE);
+    enc.varuint(1);
+    text_insert(b.by_ref(write::TEXT_INSERT, block.0, block.1), 0, "X", false);
+    stale(b, "delta delete then insert");
+
+    // The key is replaced, then a type nested two levels under its old
+    // value written into.
+    let mut b = Batch::new();
+    let enc = b.root(write::MAP_SET, write::ROOT_MAP, "document");
+    enc.str("body");
+    string(enc, "plain");
+    text_insert(b.by_ref(write::TEXT_INSERT, block.0, block.1), 0, "X", false);
+    stale(b, "map set then insert into a grandchild");
+
+    // An attribute is replaced, then the shared type it held written to.
+    let mut b = Batch::new();
+    let enc = b.by_ref(write::ATTR_SET, body.0, body.1);
+    enc.str("meta");
+    string(enc, "s");
+    let enc = b.by_ref(write::MAP_SET, meta.0, meta.1);
+    enc.str("k");
+    string(enc, "v");
+    stale(b, "attribute set then map set");
+
+    // An array range is deleted, then an element in it written to.
+    let mut b = Batch::new();
+    let enc = b.root(write::ARRAY_DELETE, write::ROOT_ARRAY, "list");
+    enc.varuint(0);
+    enc.varuint(1);
+    let enc = b.by_ref(write::MAP_SET, elem.0, elem.1);
+    enc.str("k");
+    string(enc, "v");
+    stale(b, "array delete then map set");
+
+    // The order the ops are recorded in decides: writing into the
+    // value and then replacing the key is applied.
+    let mut b = Batch::new();
+    text_insert(b.by_ref(write::TEXT_INSERT, block.0, block.1), 0, "X", false);
+    let enc = b.root(write::MAP_SET, write::ROOT_MAP, "document");
+    enc.str("body");
+    string(enc, "plain");
+    b.apply(&doc).unwrap();
+
+    let txn = doc.transact();
+    assert_eq!(
+        map.get(&txn, "body"),
+        Some(Out::Any(Any::String(Arc::from("plain"))))
+    );
+    assert_eq!(refs::lookup(&txn, body.0, body.1).unwrap_err().code, STALE_REF);
 }

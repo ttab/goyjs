@@ -373,7 +373,9 @@ scope deadlocks, as opening two `ReadTxn`s does.
 `Commit` returns a `*WriteError` for a refused batch, carrying the
 index of the op refused, the module's code and its message.
 `errors.Is(err, ErrStaleNode)` is true when the op's node is gone -
-deleted by a peer, or replaced by a lost concurrent create - and
+deleted by a peer, replaced by a lost concurrent create, or removed by
+an earlier op of the same scope, such as a key the scope re-set or an
+embed inside a range it deleted - and
 `errors.Is(err, ErrOutOfRange)` when an index or length falls outside
 the target's length counting the scope's earlier ops; the response to
 the first is to re-read, to the second a bug report. Anything else is
