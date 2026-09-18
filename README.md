@@ -15,8 +15,10 @@ participant needs on the server side:
   yjs's `toDelta()` yields, embedded nodes and attributes included, a
   `YXmlElement` or `YXmlFragment` as tag, attributes and children -
   alongside the rendered string of each.
-- Writes of strings, nested maps and arrays into root types, enough to
-  seed a document or drive a test.
+- Writes of every kind the walk reads, as batches: a `WriteTxn`
+  records text inserts, deletes, formats and deltas, node attributes,
+  children, map and array entries and the creation of rich values
+  whole, and applies them in one yrs transaction or not at all.
 - The Yjs awareness protocol, in pure Go, wire-compatible with
   [`y-protocols/awareness`](https://github.com/yjs/y-protocols).
 
@@ -30,22 +32,27 @@ through its Go API and checks the bytes against the reference `yjs` and
 
 Things worth knowing before you build on it:
 
-- **Writes cover strings, maps and arrays.** Numbers, booleans and
-  the rich types are readable but not writable. The module's batch
-  export carries the ops for all of them - text insert, delete,
-  format and apply-delta, node attributes, child insertion - so
-  adding them is Go-side work with no ABI change; see
-  [`docs/abi.md`](docs/abi.md), "Batch encoding".
+- **A write lands whole or not at all.** A `WriteTxn` records ops and
+  `Commit` applies them in one call and one yrs transaction; the
+  module validates every op first, against the document and against
+  the scope's own earlier ops, and refuses the whole batch if any
+  cannot apply. A peer never sees a half-applied edit, and an
+  `ApplyDelta` is atomic. See "Writing".
 - **Every index and length on a text is in UTF-16 code units**, the
   unit yjs counts: an embedded node is one unit, a character outside
   the Basic Multilingual Plane is two. `Value.Len` reports it and
   `UTF16Len` measures a Go string in it. An index computed from
   `len(s)` on a Go string is wrong as soon as the text holds a
   non-ASCII character.
-- **There is no write transaction and no origin.** Each write is atomic
-  on its own; a sequence of them is a sequence of yrs transactions. The
-  module's exports allow both, so both can arrive later — see
-  [`docs/abi.md`](docs/abi.md), "Notes on the write exports".
+- **An index past the end is refused, not accommodated.** yjs appends,
+  truncates or pads; a write here fails with `ErrOutOfRange` and
+  changes nothing, because an index the document no longer matches
+  is a stale view and placing the edit somewhere else is the failure
+  to avoid. A write into a node a peer has deleted fails with
+  `ErrStaleNode` the same way. Both are matched with `errors.Is`.
+- **There is no transaction origin.** The module's write export takes
+  one; no Go-side API sets it, and nothing observes one. See
+  [`docs/abi.md`](docs/abi.md), "Notes on the write export".
 - **`Value.String` is an accessor, not a `fmt.Stringer`.** It returns
   the payload for `KindString` and `""` for every other kind, so a
   `Value` printed with `%v` shows nothing unless it holds a string.
@@ -127,9 +134,18 @@ node equal what `toDelta()`, `getAttributes()` and `length` report,
 a `Node` handle re-reads a block by identity after peers have edited
 around it and reports it gone after they delete it, and the rendered
 strings of a formatted `Y.XmlText` and a `Y.XmlElement` equal yjs's
-`toString()`. `write_test.go` covers the
-other direction: nested `Input` values written in Go and applied on the
-Node side read back as the same `Y.Map` and `Y.Array` structure.
+`toString()`. `write_test.go` and `rich_write_test.go` cover the other
+direction: nested `Input` values written in Go read back on the Node
+side as the same `Y.Map` and `Y.Array` structure, and every rich write
+op - insert inheriting and explicit, embed of a value and of a block,
+delete, format setting and removing, node attributes, `ApplyDelta`
+with every op kind, children of a fragment and an element - made in Go
+lands as the same yjs call lands it natively, with indices counted
+through Swedish text and a flag emoji. A scope of several ops reaches a
+peer as one update it applies whole, a refused scope leaves the state
+vector and the diff untouched, a yjs-authored body rebuilt from its Go
+`Value` reads back in yjs as the original `toDelta()`, and each
+refusal answers with its error and changes nothing.
 `awareness_test.go` runs the same way against `y-protocols/awareness`.
 
 This suite is what proves the wasm build wire-compatible, so the
@@ -180,6 +196,23 @@ for _, run := range body.Delta() {
     _ = id
     _ = handle
 }
+txn.Commit()
+
+// Edit a block the way a yjs client does with applyDelta, as one
+// transaction: read under the scope, then record the ops. Indices
+// are UTF-16 code units.
+err := d.Write(func(w *goyjs.WriteTxn) error {
+    body, _ := d.Map("document").Get(w.ReadTxn(), "body")
+    block := body.Delta()[0].Embed.Node()
+    block.ApplyDelta(w, goyjs.Delta{
+        goyjs.Retain(goyjs.UTF16Len("Räksmörgås "), nil),
+        goyjs.Insert("mycket ", goyjs.Attrs{"bold": goyjs.Bool(true)}),
+        goyjs.Delete(3),
+    })
+    block.SetAttribute(w, "id", goyjs.String("b1"))
+    return nil
+})
+if errors.Is(err, goyjs.ErrStaleNode) { /* a peer removed the block: re-read */ }
 ```
 
 ## Transaction model
@@ -241,13 +274,90 @@ never gone.
 snapshot; on a root array it reads through the `Doc`'s open `ReadTxn`
 if there is one, else under a transaction of its own.
 
-There is no write transaction. The write methods - `MapSet`,
-`MapSetString`, `MapDelete`, `ArrayPush`, `ArrayPushString` - each take
-the mutex and make one call into the module, which opens and commits
-its own yrs transaction and creates the root if the document has not
-seen it. A sequence of writes is therefore a sequence of transactions;
-the document that results is the same, and nothing in this family of
-packages needs them to be one.
+### Writing
+
+A `WriteTxn` is a write scope: it takes the mutex when opened with
+`Doc.NewWriteTxn`, records ops as the write methods are called, and on
+`Commit` encodes them and makes one `write_batch` call into the
+module, which validates every op and then applies them all in one yrs
+transaction, or refuses them all. `Discard` releases the mutex and
+applies nothing. `Doc.Write(fn)` opens a scope, runs `fn`, and commits
+or discards for it. A scope of one `ApplyDelta` is one transaction,
+and so is a scope of twenty ops across ten nodes: a peer applying the
+resulting update sees all of it or none of it.
+
+The write methods take the scope and report nothing; every failure is
+reported by `Commit`. On a `Node` - a `YText` or `YXmlText` - they are
+`Insert`, which inherits the formatting at the index as yjs's plain
+`insert` does, `InsertWithAttributes`, which sets exactly the given
+format attributes and negates the rest, `InsertEmbed`, `Delete`,
+`Format`, where a `Null` value removes the attribute, and `ApplyDelta`,
+which is yjs's `applyDelta` with its default options. `SetAttribute`
+and `RemoveAttribute` are node attributes on a text or an element;
+`InsertChild`, `PushChild` and `DeleteChildren` are the children of an
+element or a fragment. On a `Map` they are `Set` and `Delete`, on an
+`Array` `Insert`, `Push` and `Delete`; a root handle creates its root
+if the document has not seen it, and a handle from `Value.Map()` or
+`Value.Array()` addresses the nested container it was read from by
+identity. `Doc.MapSet`, `MapSetString`, `MapDelete`, `ArrayPush` and
+`ArrayPushString` are each a scope holding one op.
+
+A rich value is created where none exists by writing it as an `Input`:
+`XMLTextValue(attrs, delta)`, `TextValue(delta)`,
+`XMLElementValue(tag, attrs, children...)`, `XMLFragmentValue(children...)`,
+under a map key with `Map.Set`, at an array index with `Array.Insert`,
+as an embed with `InsertEmbed` or `Embed`, or as a child. The value is
+created and filled inside the scope's transaction, so a peer never
+sees it empty. Creation is total: a new node's `Node` is read from the
+next transaction, not from the scope that created it.
+
+`w.ReadTxn()` is the scope's read view. It shares the scope's hold on
+the mutex and caches like any `ReadTxn`, and it sees the document as
+it was when the scope opened; the scope's writes become visible to the
+next transaction, not this one. That is enough for the create-if-absent
+an editor performs per field:
+
+```go
+err := doc.Write(func(w *goyjs.WriteTxn) error {
+    t := w.ReadTxn()
+    if _, exists := fields.Get(t, key); !exists {
+        fields.Set(w, key, goyjs.XMLTextValue(nil, seed))
+    }
+    return nil
+})
+```
+
+The read and the conditional create are one scope, so another
+goroutine's create on the same `Doc` cannot slip between them. A
+concurrent create by a peer still can: yjs resolves two sets of one
+map key to one winner, the loser's value is deleted with everything
+typed into it, and nothing on the wire prevents it. What the scope
+gives the caller afterwards is `ErrStaleNode` on the next write to the
+loser and `ok == false` on the next read, instead of silent
+acceptance. Opening a `ReadTxn` or a second `WriteTxn` from inside a
+scope deadlocks, as opening two `ReadTxn`s does.
+
+`Commit` returns a `*WriteError` for a refused batch, carrying the
+index of the op refused, the module's code and its message.
+`errors.Is(err, ErrStaleNode)` is true when the op's node is gone -
+deleted by a peer, or replaced by a lost concurrent create - and
+`errors.Is(err, ErrOutOfRange)` when an index or length falls outside
+the target's length counting the scope's earlier ops; the response to
+the first is to re-read, to the second a bug report. Anything else is
+a caller error, such as a text op on a fragment. An op the binding
+refuses when it is recorded - a shared type in a format position, a
+negative index, a child that is not an XML value, a handle from
+another `Doc` - stops the scope recording, and `Commit` returns it
+without calling the module. In every case the document is unchanged.
+
+A trap during `Commit` - a yrs panic inside the batch - returns a
+`*TrapError` and the `Doc` is dead, as after any trap. How much of the
+batch yrs applied before the panic cannot be known, and does not
+matter: the partial state exists only in an instance nothing will ever
+encode an update from again, so no peer sees it, and from the outside
+the failed batch is a no-op like any other refusal. What the caller
+has lost is the `Doc`; it re-syncs into a new one and derives the edit
+again from what it then reads.
 
 ## Errors and traps
 
@@ -263,6 +373,9 @@ panic message. The `Doc` is unusable afterwards; every later call
 fails the same way, and `Close` is the only thing left to do with it.
 The cost of a panic inside the document implementation is one
 document, not the process.
+
+`WriteTxn.Commit` returns a `*WriteError` for a batch the module or
+the binding refused; see "Writing".
 
 Methods that return no error - `StateVectorV1`, `EncodeDiffV1`, the
 readers - panic with the error when the module fails them. Those

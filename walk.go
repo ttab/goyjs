@@ -167,13 +167,15 @@ func (v Value) JSONMap() map[string]Value {
 // Map returns the nested YMap when Kind == KindMap, and nil otherwise.
 // The Map reads the subtree the Value already holds; the ReadTxn its
 // methods take is accepted for uniformity with root maps and may be
-// the one the Value was read under.
+// the one the Value was read under. The handle also carries the
+// identity of the map it was read from, so its write methods address
+// that map under a later WriteTxn.
 func (v Value) Map() *Map {
 	if v.kind != KindMap {
 		return nil
 	}
 
-	return &Map{entries: v.dict}
+	return &Map{doc: v.doc, root: v.root, ref: v.ref, entries: v.dict}
 }
 
 // Array returns the nested YArray when Kind == KindArray, and nil
@@ -183,7 +185,7 @@ func (v Value) Array() *Array {
 		return nil
 	}
 
-	return &Array{items: v.list}
+	return &Array{doc: v.doc, root: v.root, ref: v.ref, items: v.list}
 }
 
 // Node returns a handle to the shared type the value was read from,
@@ -315,6 +317,11 @@ type ReadTxn struct {
 	roots map[rootRef]Value
 	nodes map[ref]Value
 	open  bool
+
+	// scoped marks the read view of a WriteTxn, which shares the
+	// scope's hold on txMu. Its Commit is a no-op: the scope owns the
+	// release.
+	scoped bool
 }
 
 type rootRef struct {
@@ -347,13 +354,24 @@ func (d *Doc) NewReadTxn() *ReadTxn {
 	return t
 }
 
-// Commit releases the transaction. Safe to call more than once.
+// Commit releases the transaction. Safe to call more than once. On
+// the read view of a WriteTxn it does nothing: the scope's Commit or
+// Discard releases both.
 //
 // The cache lock is held for the whole body. A no-transaction read on
 // another goroutine may be inside tryRoot and therefore inside the
 // instance, and txMu must not be released - which would admit a
 // writer - until that read has left it.
 func (t *ReadTxn) Commit() {
+	if t.scoped {
+		return
+	}
+
+	t.close()
+}
+
+// close ends the transaction and releases txMu, whoever owns it.
+func (t *ReadTxn) close() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -541,33 +559,36 @@ func (d *Doc) nodeValue(t *ReadTxn, r ref) Value {
 
 // Map returns a handle to the root YMap with the given name. The
 // handle is valid for the document's lifetime; its reads take a
-// ReadTxn. Reading creates nothing: a root the document has never seen
-// reads as an empty map and stays absent.
+// ReadTxn and its writes a WriteTxn. Reading creates nothing: a root
+// the document has never seen reads as an empty map and stays absent.
+// Writing creates the root if the document has not seen it.
 func (d *Doc) Map(name string) *Map {
-	return &Map{doc: d, name: name}
+	return &Map{doc: d, root: rootRef{kind: rootMap, name: name}}
 }
 
 // Array returns a handle to the root YArray with the given name. See
 // Map.
 func (d *Doc) Array(name string) *Array {
-	return &Array{doc: d, name: name}
+	return &Array{doc: d, root: rootRef{kind: rootArray, name: name}}
 }
 
-// Map is a read-only view of a YMap: a root, resolved through the
+// Map is a handle to a YMap: a root, whose reads resolve through the
 // ReadTxn each read takes, or a nested map carrying its decoded
-// entries.
+// entries and the identity of the item holding it. Reads take a
+// ReadTxn; writes take a WriteTxn.
 type Map struct {
 	doc     *Doc
-	name    string
+	root    rootRef
+	ref     ref
 	entries map[string]Value
 }
 
 func (m *Map) resolve(t *ReadTxn) map[string]Value {
-	if m.doc == nil {
+	if m.ref.nested {
 		return m.entries
 	}
 
-	return m.doc.rootValue(t, rootMap, m.name).dict
+	return m.doc.rootValue(t, rootMap, m.root.name).dict
 }
 
 // Len returns the number of entries in the map.
@@ -593,20 +614,22 @@ func (m *Map) ForEach(t *ReadTxn, fn func(key string, value Value) bool) {
 	}
 }
 
-// Array is a read-only view of a YArray: a root, or a nested array
-// carrying its decoded elements.
+// Array is a handle to a YArray: a root, or a nested array carrying
+// its decoded elements and the identity of the item holding it. Reads
+// take a ReadTxn; writes take a WriteTxn.
 type Array struct {
 	doc   *Doc
-	name  string
+	root  rootRef
+	ref   ref
 	items []Value
 }
 
 func (a *Array) resolve(t *ReadTxn) []Value {
-	if a.doc == nil {
+	if a.ref.nested {
 		return a.items
 	}
 
-	return a.doc.rootValue(t, rootArray, a.name).list
+	return a.doc.rootValue(t, rootArray, a.root.name).list
 }
 
 // Len returns the number of elements in the array. It takes no

@@ -542,3 +542,49 @@ func (h *nodeHelper) xmlFragmentSnapshot(t *testing.T, docID int, root string) [
 
 	return v
 }
+
+// textAt names a Y.XmlText for the helper's write commands: the one
+// under root.key, or the embedded Y.XmlText at delta op block of it
+// when block is non-negative.
+type textAt struct {
+	root, key string
+	block     int
+}
+
+// xmlTextWrite performs one native yjs write on the Y.XmlText at. op
+// names the yjs method; args are its arguments as the helper's
+// xmlTextWrite reads them.
+func (h *nodeHelper) xmlTextWrite(t *testing.T, docID int, at textAt, op string, args map[string]any) {
+	t.Helper()
+
+	msg := map[string]any{"docId": docID, "root": at.root, "key": at.key, "op": op}
+	if at.block >= 0 {
+		msg["block"] = at.block
+	}
+
+	for k, v := range args {
+		msg[k] = v
+	}
+
+	h.call(t, "xmlTextWrite", msg)
+}
+
+// fragmentAt names a Y.XmlFragment or Y.XmlElement for the helper's
+// write commands: the root fragment, or the element reached by
+// descending path from it.
+type fragmentAt struct {
+	root string
+	path []int
+}
+
+// xmlFragmentWrite performs one native yjs write on the node at.
+func (h *nodeHelper) xmlFragmentWrite(t *testing.T, docID int, at fragmentAt, op string, args map[string]any) {
+	t.Helper()
+
+	msg := map[string]any{"docId": docID, "root": at.root, "op": op, "path": at.path}
+	for k, v := range args {
+		msg[k] = v
+	}
+
+	h.call(t, "xmlFragmentWrite", msg)
+}

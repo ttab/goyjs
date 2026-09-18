@@ -132,15 +132,12 @@ then still read the message.
 | `diff_v2(doc, sv_ptr, sv_len)` | buffer | As `diff_v1`, as a v2 update. The state vector is still v1 encoded; there is only one state vector format. |
 | `export(doc, root_kind: u32, root_ptr, root_len, path_ptr, path_len)` | buffer | The value at a key path under a named root, as an encoded tree. See below. |
 | `export_ref(doc, client: u64, clock: u32)` | buffer | The subtree of the nested type held by item `(client, clock)`, or `UNDEFINED` if there is no such item, it is not a shared type, or it is deleted. |
-| `write_batch(doc, ops_ptr, ops_len, origin_ptr, origin_len)` | status | Applies a batch of write ops as one yrs transaction, or refuses the whole batch. See "Batch encoding". |
-| `map_set(doc, root_ptr, root_len, key_ptr, key_len, input_ptr, input_len, origin_ptr, origin_len)` | status | The one-op form of `write_batch` with `MAP_SET` on a root YMap: sets the key to the decoded input tree, replacing any previous value. |
-| `map_delete(doc, root_ptr, root_len, key_ptr, key_len, origin_ptr, origin_len)` | status | The one-op form of `write_batch` with `MAP_DELETE` on a root YMap. A missing key, or an absent root, is a successful no-op. |
-| `array_push(doc, root_ptr, root_len, input_ptr, input_len, origin_ptr, origin_len)` | status | The one-op form of `write_batch` with `ARRAY_PUSH` on a root YArray. |
+| `write_batch(doc, ops_ptr, ops_len, origin_ptr, origin_len)` | status | Applies a batch of write ops as one yrs transaction, or refuses the whole batch. The one write export. See "Batch encoding". |
 | `last_error_code()` | `i32` | The code of the last failed document export, or 0. |
 | `last_error()` | packed `(ptr, len)` | The message of the last failed document export, or 0. Module-owned; do not free. |
 | `last_error_index()` | `i64` | The index of the op the last failed `write_batch` refused, or -1. |
 
-Notes on the write exports:
+Notes on the write export:
 
 - The **origin** bytes, when non-empty, become the yrs transaction's
   origin. The binding always passes an empty one: no Go-side write API
@@ -153,9 +150,10 @@ Notes on the write exports:
   contains the root only once something has been inserted under it,
   which is also how yjs behaves. A refused batch may therefore have
   created its root targets, and nothing observable has changed.
-- **The single-op exports** go through the same decoder, the same
-  validation and the same transaction as `write_batch`; there is one
-  write path.
+- **Every Go-side write is a batch.** The binding's `WriteTxn` records
+  ops and commits them in one `write_batch` call; the single-op write
+  methods are a scope holding one op. There is one write path and one
+  validator.
 - The v1 apply exports do not special-case an empty buffer; the binding
   keeps its `ErrEmptyUpdate` check in front of them. An empty buffer
   decodes as `DECODE` if it does get through.
@@ -209,9 +207,9 @@ subtree that no peer can see.
 ## Tree encoding
 
 Document content crosses the boundary in one format in both
-directions: `export` and `export_ref` produce it, `write_batch` and
-the single-op exports consume it. It is a small tagged binary tree: a value
-is a tag byte followed by a payload whose shape the tag fixes.
+directions: `export` and `export_ref` produce it, `write_batch`
+consumes it. It is a small tagged binary tree: a value is a tag byte
+followed by a payload whose shape the tag fixes.
 Variable-length payloads carry a **varuint** - a byte length for
 strings and bytes, an element count for containers, attribute maps and
 deltas - and nothing else is framed. Because the module and the binding
@@ -313,9 +311,9 @@ A value being written - the payload of `MAP_SET`, `ARRAY_INSERT`,
 `XML_PUSH`, an embed inside a delta, an attribute value - is the same
 format with these rules:
 
-- A single-op export's buffer holds exactly one value. Trailing bytes
-  are `INVALID_ARGUMENT`; they mean the two sides disagree about the
-  format.
+- A batch holds exactly the values its ops declare. Trailing bytes
+  after the last op are `INVALID_ARGUMENT`; they mean the two sides
+  disagree about the format.
 - `UNDEFINED`, `NULL`, `BOOL`, `INT`, `FLOAT`, `STRING`, `BYTES`,
   `JSON_ARRAY` and `JSON_MAP` become the corresponding `Any`. Inside a
   `JSON_ARRAY` or `JSON_MAP`, only these tags may appear.

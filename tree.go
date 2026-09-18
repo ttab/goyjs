@@ -10,7 +10,7 @@ import (
 
 // The tree encoding is the one format in which document content
 // crosses the ABI, in both directions: export and export_ref produce
-// it, write_batch and the single-op write exports consume it.
+// it, write_batch consumes it.
 // docs/abi.md §"Tree encoding" is the
 // specification; this file is the Go side of it and must agree with
 // rust/src/tree.rs byte for byte.
@@ -442,7 +442,8 @@ func (t *treeDecoder) dict() (map[string]Value, error) {
 
 // encodeInput writes an Input in the tree encoding's input subset. A
 // value being written has no identity yet, so its ref is the root
-// marker.
+// marker, and the fields only the module can fill - the rendered
+// string, the UTF-16 length - are written empty.
 func encodeInput(in Input) []byte {
 	var e lib0.Encoder
 
@@ -456,26 +457,129 @@ func encodeInputTo(e *lib0.Encoder, in Input) {
 	case inputString:
 		e.WriteBytes([]byte{tagString})
 		e.WriteVarString(in.str)
+	case inputNull:
+		e.WriteBytes([]byte{tagNull})
+	case inputBool:
+		b := byte(0)
+		if in.bool {
+			b = 1
+		}
+
+		e.WriteBytes([]byte{tagBool, b})
+	case inputInt:
+		e.WriteBytes([]byte{tagInt})
+		e.WriteBytes(binary.LittleEndian.AppendUint64(nil, uint64(in.int)))
+	case inputFloat:
+		e.WriteBytes([]byte{tagFloat})
+		e.WriteBytes(binary.LittleEndian.AppendUint64(nil, math.Float64bits(in.float)))
+	case inputBytes:
+		e.WriteBytes([]byte{tagBytes})
+		e.WriteVarUint(uint64(len(in.bytes)))
+		e.WriteBytes(in.bytes)
+	case inputJSONMap:
+		e.WriteBytes([]byte{tagJSONMap})
+		encodeEntriesTo(e, in.mapV)
+	case inputJSONArray:
+		e.WriteBytes([]byte{tagJSONArray})
+		encodeListTo(e, in.arrV)
 	case inputMap:
 		e.WriteBytes([]byte{tagMap, refRoot})
-		e.WriteVarUint(uint64(len(in.mapV)))
-
-		for k, child := range in.mapV {
-			e.WriteVarString(k)
-			encodeInputTo(e, child)
-		}
+		encodeEntriesTo(e, in.mapV)
 	case inputArray:
 		e.WriteBytes([]byte{tagArray, refRoot})
-		e.WriteVarUint(uint64(len(in.arrV)))
-
-		for _, child := range in.arrV {
-			encodeInputTo(e, child)
+		encodeListTo(e, in.arrV)
+	case inputText, inputXMLText:
+		tag := tagText
+		if in.kind == inputXMLText {
+			tag = tagXMLText
 		}
+
+		// ref, rendered string, length: the module's fields, empty.
+		e.WriteBytes([]byte{tag, refRoot})
+		e.WriteVarString("")
+		e.WriteVarUint(0)
+		encodeAttrsTo(e, in.attrs)
+		encodeDeltaTo(e, in.delta)
+	case inputXMLElem:
+		e.WriteBytes([]byte{tagXMLElem, refRoot})
+		e.WriteVarString("")
+		e.WriteVarString(in.tag)
+		encodeAttrsTo(e, in.attrs)
+		encodeListTo(e, in.arrV)
+	case inputXMLFrag:
+		e.WriteBytes([]byte{tagXMLFrag, refRoot})
+		encodeListTo(e, in.arrV)
 	default:
-		// Unreachable: the zero Input is inputString, an empty
-		// string, and the constructors produce nothing else. Kept so
-		// a kind added without an encoder writes something the module
+		// Unreachable: every inputKind has a case above. Kept so a
+		// kind added without an encoder writes something the module
 		// accepts rather than nothing.
 		e.WriteBytes([]byte{tagNull})
 	}
+}
+
+func encodeEntriesTo(e *lib0.Encoder, entries map[string]Input) {
+	e.WriteVarUint(uint64(len(entries)))
+
+	for k, v := range entries {
+		e.WriteVarString(k)
+		encodeInputTo(e, v)
+	}
+}
+
+func encodeListTo(e *lib0.Encoder, items []Input) {
+	e.WriteVarUint(uint64(len(items)))
+
+	for _, v := range items {
+		encodeInputTo(e, v)
+	}
+}
+
+// encodeAttrsTo writes an attribute map, node or format: the two share
+// a layout and differ only in what values the module accepts, which
+// checkFormatAttrs has already enforced for a format position.
+func encodeAttrsTo(e *lib0.Encoder, attrs Attrs) {
+	encodeEntriesTo(e, attrs)
+}
+
+// encodeDeltaTo writes a write delta. Empty text inserts are dropped,
+// as yjs's applyDelta drops them; they would move nothing and insert
+// nothing.
+func encodeDeltaTo(e *lib0.Encoder, delta Delta) {
+	n := 0
+
+	for _, op := range delta {
+		if !op.empty() {
+			n++
+		}
+	}
+
+	e.WriteVarUint(uint64(n))
+
+	for _, op := range delta {
+		if op.empty() {
+			continue
+		}
+
+		e.WriteBytes([]byte{op.kind})
+
+		switch op.kind {
+		case opText:
+			e.WriteVarString(op.text)
+			encodeAttrsTo(e, op.attrs)
+		case opEmbed:
+			encodeInputTo(e, op.embed)
+			encodeAttrsTo(e, op.attrs)
+		case opRetain:
+			e.WriteVarUint(uint64(op.n))
+			encodeAttrsTo(e, op.attrs)
+		case opDelete:
+			e.WriteVarUint(uint64(op.n))
+		}
+	}
+}
+
+// empty reports whether the op inserts nothing and moves nothing: an
+// Insert of the empty string.
+func (op Op) empty() bool {
+	return op.kind == opText && op.text == ""
 }

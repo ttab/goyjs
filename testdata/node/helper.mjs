@@ -216,10 +216,7 @@ const handlers = {
   // embedded Y.XmlText at delta op msg.block of it when block is given.
   xmlTextInsert(msg) {
     let text = xmlTextAt(msg)
-    if (typeof msg.block === 'number') {
-      text = text.toDelta()[msg.block].insert
-      if (!(text instanceof Y.XmlText)) throw new Error(`op ${msg.block} is not an embedded Y.XmlText`)
-    }
+    if (typeof msg.block === 'number') text = embeddedBlock(text, msg.block)
     text.insert(msg.index | 0, String(msg.value))
     return {}
   },
@@ -247,6 +244,97 @@ const handlers = {
   xmlFragmentSnapshot(msg) {
     const d = getDoc(msg.docId)
     return { value: snapshotXmlChildren(d.getXmlFragment(msg.root)) }
+  },
+
+  // Performs one native yjs write on the Y.XmlText under root.key - or
+  // on the embedded Y.XmlText at delta op msg.block of it - so the Go
+  // side can hold its own write to what yjs does for the same call.
+  // msg.op names the method and the other fields are its arguments,
+  // with the attribute name of setAttribute and removeAttribute in
+  // "attr". An insert without "attributes" inherits, as
+  // insert(index, text) does; an embed is {xmltext: spec} or {embed:
+  // json}; applyDelta takes ops in yjs form with embeds wrapped the
+  // same way.
+  xmlTextWrite(msg) {
+    const d = getDoc(msg.docId)
+    let text = xmlTextAt(msg)
+    if (typeof msg.block === 'number') text = embeddedBlock(text, msg.block)
+    d.transact(() => {
+      switch (msg.op) {
+        case 'insert':
+          if (msg.attributes === undefined) text.insert(msg.index | 0, String(msg.value))
+          else text.insert(msg.index | 0, String(msg.value), msg.attributes)
+          break
+        case 'insertEmbed': {
+          const [embed, spec] = embedOf(msg.value)
+          text.insertEmbed(msg.index | 0, embed, msg.attributes || {})
+          if (spec) buildXmlText(embed, spec)
+          break
+        }
+        case 'delete':
+          text.delete(msg.index | 0, msg.length | 0)
+          break
+        case 'format':
+          text.format(msg.index | 0, msg.length | 0, msg.attributes || {})
+          break
+        case 'setAttribute':
+          text.setAttribute(msg.attr, msg.value)
+          break
+        case 'removeAttribute':
+          text.removeAttribute(msg.attr)
+          break
+        case 'applyDelta': {
+          const pending = []
+          const delta = msg.delta.map(op => {
+            if (op.insert === undefined || typeof op.insert === 'string') return op
+            const [embed, spec] = embedOf(op.insert)
+            if (spec) pending.push([embed, spec])
+            return Object.assign({}, op, { insert: embed })
+          })
+          text.applyDelta(delta)
+          for (const [embed, spec] of pending) buildXmlText(embed, spec)
+          break
+        }
+        default:
+          throw new Error(`unknown xmlTextWrite op ${msg.op}`)
+      }
+    })
+    return {}
+  },
+
+  // Performs one native yjs write on the root Y.XmlFragment, or on the
+  // element reached by descending msg.path (child indices) from it:
+  // insert child specs at an index, delete a range of children, set or
+  // remove an attribute.
+  xmlFragmentWrite(msg) {
+    const d = getDoc(msg.docId)
+    let node = d.getXmlFragment(msg.root)
+    for (const i of msg.path || []) {
+      node = node.get(i)
+      if (!(node instanceof Y.XmlElement)) throw new Error(`child ${i} is not a Y.XmlElement`)
+    }
+    d.transact(() => {
+      switch (msg.op) {
+        case 'insert': {
+          const made = (msg.children || []).map(makeXmlChild)
+          node.insert(msg.index | 0, made.map(m => m.node))
+          for (const m of made) m.fill()
+          break
+        }
+        case 'delete':
+          node.delete(msg.index | 0, msg.length | 0)
+          break
+        case 'setAttribute':
+          node.setAttribute(msg.attr, msg.value)
+          break
+        case 'removeAttribute':
+          node.removeAttribute(msg.attr)
+          break
+        default:
+          throw new Error(`unknown xmlFragmentWrite op ${msg.op}`)
+      }
+    })
+    return {}
   },
 
   // --- Awareness protocol -------------------------------------------------
@@ -369,6 +457,19 @@ function xmlTextAt(msg) {
   return text
 }
 
+function embeddedBlock(text, block) {
+  const embedded = text.toDelta()[block].insert
+  if (!(embedded instanceof Y.XmlText)) throw new Error(`op ${block} is not an embedded Y.XmlText`)
+  return embedded
+}
+
+// An embed argument: {xmltext: spec} is a Y.XmlText to insert and then
+// fill from spec, {embed: json} a plain insertEmbed value.
+function embedOf(value) {
+  if (value && value.xmltext) return [new Y.XmlText(), value.xmltext]
+  return [value.embed, null]
+}
+
 function buildXmlText(text, spec) {
   for (const [k, v] of Object.entries(spec.attrs || {})) text.setAttribute(k, v)
   let index = 0
@@ -401,18 +502,29 @@ function snapshotXmlText(text) {
   return { attrs: text.getAttributes(), length: text.length, delta }
 }
 
-function buildXmlChildren(parent, specs) {
-  for (const spec of specs || []) {
-    if (spec.text) {
-      const t = new Y.XmlText()
-      parent.push([t])
-      buildXmlText(t, spec.text)
-    } else {
-      const e = new Y.XmlElement(spec.elem.tag)
-      parent.push([e])
+// A child of a fragment or element from its spec - {text: xmltext spec}
+// or {elem: {tag, attrs, children}} - as the node to insert and the
+// fill to run once it is integrated.
+function makeXmlChild(spec) {
+  if (spec.text) {
+    const t = new Y.XmlText()
+    return { node: t, fill: () => buildXmlText(t, spec.text) }
+  }
+  const e = new Y.XmlElement(spec.elem.tag)
+  return {
+    node: e,
+    fill: () => {
       for (const [k, v] of Object.entries(spec.elem.attrs || {})) e.setAttribute(k, v)
       buildXmlChildren(e, spec.elem.children)
-    }
+    },
+  }
+}
+
+function buildXmlChildren(parent, specs) {
+  for (const spec of specs || []) {
+    const made = makeXmlChild(spec)
+    parent.push([made.node])
+    made.fill()
   }
 }
 

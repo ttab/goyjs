@@ -87,9 +87,10 @@ func (e *TrapError) Unwrap() error { return e.Err }
 
 // moduleError is a failure the module reported through the ABI's
 // error path for a call other than an update apply, which has
-// ApplyError. Its causes are arguments the module could not read - a
-// root name or key that is not UTF-8 - and, in principle, a handle
-// mismatch, which the binding never produces.
+// ApplyError, or a write, which has WriteError. Its causes are
+// arguments the module could not read - a root name that is not
+// UTF-8 - and, in principle, a handle mismatch, which the binding
+// never produces.
 type moduleError struct {
 	op      string
 	code    int
@@ -139,8 +140,8 @@ var exportNames = []string{
 	"doc_new", "doc_destroy", "doc_client_id",
 	"apply_v1", "apply_v2",
 	"state_vector", "encode_state_v1", "encode_state_v2", "diff_v1", "diff_v2",
-	"export", "export_ref", "map_set", "map_delete", "array_push",
-	"last_error_code", "last_error",
+	"export", "export_ref", "write_batch",
+	"last_error_code", "last_error", "last_error_index",
 }
 
 // compiledModule compiles the embedded module once and hands out the
@@ -233,8 +234,8 @@ type instance struct {
 	docNew, docDestroy, docClientID                           api.Function
 	applyV1, applyV2                                          api.Function
 	stateVector, encodeStateV1, encodeStateV2, diffV1, diffV2 api.Function
-	export, exportRef, mapSet, mapDelete, arrayPush           api.Function
-	lastErrorCode, lastError                                  api.Function
+	export, exportRef, writeBatch                             api.Function
+	lastErrorCode, lastError, lastErrorIndex                  api.Function
 }
 
 // newInstance instantiates the module and creates its document.
@@ -276,11 +277,10 @@ func newInstance(clientID uint64) (*instance, error) {
 	in.diffV2 = mod.ExportedFunction("diff_v2")
 	in.export = mod.ExportedFunction("export")
 	in.exportRef = mod.ExportedFunction("export_ref")
-	in.mapSet = mod.ExportedFunction("map_set")
-	in.mapDelete = mod.ExportedFunction("map_delete")
-	in.arrayPush = mod.ExportedFunction("array_push")
+	in.writeBatch = mod.ExportedFunction("write_batch")
 	in.lastErrorCode = mod.ExportedFunction("last_error_code")
 	in.lastError = mod.ExportedFunction("last_error")
+	in.lastErrorIndex = mod.ExportedFunction("last_error_index")
 
 	// Checked before the document exists, so a module that does not
 	// speak this ABI fails with a message that says so rather than
@@ -419,14 +419,40 @@ func (in *instance) buffer(op string, fn api.Function, params ...uint64) ([]byte
 
 // failure reads the error the last document export recorded.
 func (in *instance) failure(op string) error {
-	code, err := in.call32("last_error_code", in.lastErrorCode)
+	code, message, err := in.lastFailure()
 	if err != nil {
 		return err
 	}
 
-	packed, err := in.call("last_error", in.lastError)
+	return &moduleError{op: op, code: code, message: message}
+}
+
+// writeFailure reads the error a refused write_batch recorded,
+// including the index of the op it refused.
+func (in *instance) writeFailure() error {
+	code, message, err := in.lastFailure()
 	if err != nil {
 		return err
+	}
+
+	index, err := in.call("last_error_index", in.lastErrorIndex)
+	if err != nil {
+		return err
+	}
+
+	return &WriteError{Index: int(int64(index)), Code: code, Message: message}
+}
+
+// lastFailure reads the code and message of the last failed export.
+func (in *instance) lastFailure() (int, string, error) {
+	code, err := in.call32("last_error_code", in.lastErrorCode)
+	if err != nil {
+		return 0, "", err
+	}
+
+	packed, err := in.call("last_error", in.lastError)
+	if err != nil {
+		return 0, "", err
 	}
 
 	var message string
@@ -439,7 +465,7 @@ func (in *instance) failure(op string) error {
 		}
 	}
 
-	return &moduleError{op: op, code: int(int32(code)), message: message}
+	return int(int32(code)), message, nil
 }
 
 // put copies b into a module buffer and returns its address. The

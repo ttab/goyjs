@@ -6,7 +6,8 @@
 //! into a `mem_alloc` buffer or handed back as a packed (pointer,
 //! length) pair the Go side reads and then `mem_free`s. Document
 //! content crosses in the tree encoding of `tree.rs`; writes cross as
-//! the batch encoding of `write.rs`.
+//! the batch encoding of `write.rs`, through the one export
+//! `write_batch`.
 //!
 //! docs/abi.md is the specification of everything exported here. The
 //! two must move together: the module is a committed build artifact
@@ -37,15 +38,13 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
-
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{Array, Doc, Map, OffsetKind, Options, Out, ReadTxn, StateVector, Transact, Update};
 
 use error::{fail, run_buffer, run_status, run_value, Failure, INVALID_ARGUMENT};
 use path::Segment;
-use write::{Action, Op, Target, ROOT_ARRAY, ROOT_MAP, ROOT_TEXT, ROOT_XML_FRAGMENT};
+use write::{ROOT_ARRAY, ROOT_MAP, ROOT_TEXT, ROOT_XML_FRAGMENT};
 
 /// Version of the export set and the encodings. The Go binding checks
 /// it at load so a module rebuilt from older source fails loudly
@@ -309,108 +308,6 @@ pub extern "C" fn write_batch(
 
         write::apply(&doc, ops, origin)
     })
-}
-
-/// Sets `key` in the named root YMap to the decoded input value,
-/// replacing whatever was there. The root is created if absent. This
-/// is the one-op form of `write_batch` with `MAP_SET` on a root
-/// target, and goes through the same validation and the same
-/// transaction.
-#[no_mangle]
-pub extern "C" fn map_set(
-    doc: u32,
-    root_ptr: u32,
-    root_len: u32,
-    key_ptr: u32,
-    key_len: u32,
-    input_ptr: u32,
-    input_len: u32,
-    origin_ptr: u32,
-    origin_len: u32,
-) -> i32 {
-    run_status(|| {
-        let root = utf8("root name", unsafe { mem::bytes(root_ptr, root_len) })?;
-        let key = utf8("key", unsafe { mem::bytes(key_ptr, key_len) })?;
-        let value = tree::decode_input(unsafe { mem::bytes(input_ptr, input_len) })?;
-        let origin = unsafe { mem::bytes(origin_ptr, origin_len) };
-        let doc = handles::get(doc)?;
-
-        let op = Op {
-            target: root_target(ROOT_MAP, root),
-            action: Action::MapSet {
-                key: Arc::from(key),
-                value,
-            },
-        };
-
-        write::apply(&doc, vec![op], origin)
-    })
-}
-
-/// Removes `key` from the named root YMap. A missing key, or a root the
-/// document has never seen, is a successful no-op: the caller wanted
-/// the key gone and it is. The one-op form of `write_batch` with
-/// `MAP_DELETE`.
-#[no_mangle]
-pub extern "C" fn map_delete(
-    doc: u32,
-    root_ptr: u32,
-    root_len: u32,
-    key_ptr: u32,
-    key_len: u32,
-    origin_ptr: u32,
-    origin_len: u32,
-) -> i32 {
-    run_status(|| {
-        let root = utf8("root name", unsafe { mem::bytes(root_ptr, root_len) })?;
-        let key = utf8("key", unsafe { mem::bytes(key_ptr, key_len) })?;
-        let origin = unsafe { mem::bytes(origin_ptr, origin_len) };
-        let doc = handles::get(doc)?;
-
-        let op = Op {
-            target: root_target(ROOT_MAP, root),
-            action: Action::MapDelete {
-                key: Arc::from(key),
-            },
-        };
-
-        write::apply(&doc, vec![op], origin)
-    })
-}
-
-/// Appends the decoded input value to the named root YArray, creating
-/// the root if absent. The one-op form of `write_batch` with
-/// `ARRAY_PUSH`.
-#[no_mangle]
-pub extern "C" fn array_push(
-    doc: u32,
-    root_ptr: u32,
-    root_len: u32,
-    input_ptr: u32,
-    input_len: u32,
-    origin_ptr: u32,
-    origin_len: u32,
-) -> i32 {
-    run_status(|| {
-        let root = utf8("root name", unsafe { mem::bytes(root_ptr, root_len) })?;
-        let value = tree::decode_input(unsafe { mem::bytes(input_ptr, input_len) })?;
-        let origin = unsafe { mem::bytes(origin_ptr, origin_len) };
-        let doc = handles::get(doc)?;
-
-        let op = Op {
-            target: root_target(ROOT_ARRAY, root),
-            action: Action::ArrayPush { value },
-        };
-
-        write::apply(&doc, vec![op], origin)
-    })
-}
-
-fn root_target(kind: u8, name: &str) -> Target {
-    Target::Root {
-        kind,
-        name: name.to_owned(),
-    }
 }
 
 fn utf8<'a>(what: &str, b: &'a [u8]) -> Result<&'a str, Failure> {

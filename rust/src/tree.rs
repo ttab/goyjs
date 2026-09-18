@@ -93,7 +93,7 @@ pub const OP_RETAIN: u8 = 2;
 /// Delta op, input only: delete varuint n units.
 pub const OP_DELETE: u8 = 3;
 
-/// Deepest nesting `decode_input` accepts. A Go `Input` never comes
+/// Deepest nesting `decode_value` accepts. A Go `Input` never comes
 /// close; the limit exists so a corrupt buffer becomes an error rather
 /// than a stack overflow, which would trap the whole instance.
 const MAX_INPUT_DEPTH: usize = 256;
@@ -476,28 +476,8 @@ fn truncated(what: &str) -> Failure {
     )
 }
 
-/// Decodes one complete input value. The buffer must hold exactly one
-/// value; trailing bytes are an error, since they mean the two sides
-/// disagree about the format.
-pub fn decode_input(buf: &[u8]) -> Result<Input, Failure> {
-    let mut dec = Decoder::new(buf);
-    let value = decode_value(&mut dec, 0)?;
-
-    if dec.remaining() != 0 {
-        return Err(fail(
-            INVALID_ARGUMENT,
-            format!(
-                "encoded tree has {} trailing bytes after the value",
-                dec.remaining()
-            ),
-        ));
-    }
-
-    Ok(value)
-}
-
-/// Decodes one input value from the middle of a larger buffer, as a
-/// batch op's payload.
+/// Decodes one input value from a batch: an op's payload, an embed in
+/// a delta, an attribute value.
 pub fn decode_value(dec: &mut Decoder, depth: usize) -> Result<Input, Failure> {
     if depth > MAX_INPUT_DEPTH {
         return Err(too_deep());
