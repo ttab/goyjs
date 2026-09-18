@@ -170,7 +170,7 @@ func TestGoPositionsAreYjsPositions(t *testing.T) {
 
 		want := h.positionCreate(t, nodeDoc, c.at(), c.index, c.assoc)
 
-		if got := p.Encode(); !bytes.Equal(got, want.binary) {
+		if got := mustEncode(t, p); !bytes.Equal(got, want.binary) {
 			t.Errorf("%s: binary form = %x, yjs encodes %x", c.name, got, want.binary)
 		}
 
@@ -228,7 +228,7 @@ func TestYjsPositionsResolveInGo(t *testing.T) {
 			continue
 		}
 
-		if got := mine.Encode(); !bytes.Equal(got, made.binary) {
+		if got := mustEncode(t, mine); !bytes.Equal(got, made.binary) {
 			t.Errorf("%s: binary form = %x, yjs encodes %x", c.name, got, made.binary)
 		}
 
@@ -255,7 +255,7 @@ func expectSameOffset(
 	}
 
 	forms := map[string]posForm{
-		"binary": binaryForm(p.Encode()),
+		"binary": binaryForm(mustEncode(t, p)),
 		"json":   jsonForm(marshalPosition(t, p)),
 	}
 
@@ -311,7 +311,7 @@ func TestPositionFormsRoundTripThroughYjs(t *testing.T) {
 			continue
 		}
 
-		encoded := p.Encode()
+		encoded := mustEncode(t, p)
 		marshalled := marshalPosition(t, p)
 
 		stripped, err := DecodePosition(encoded)
@@ -351,7 +351,7 @@ func TestPositionFormsRoundTripThroughYjs(t *testing.T) {
 			continue
 		}
 
-		if got := mineFromBinary.Encode(); !bytes.Equal(got, made.binary) {
+		if got := mustEncode(t, mineFromBinary); !bytes.Equal(got, made.binary) {
 			t.Errorf("%s: Go re-encodes yjs's bytes as %x, want %x", c.name, got, made.binary)
 		}
 
@@ -471,7 +471,7 @@ func TestConcurrentEditsMovePositionsAlike(t *testing.T) {
 			t.Errorf("%s: offset %d after the editing, want %d", c.name, got.Offset, want)
 		}
 
-		yjs := h.positionResolve(t, nodeDoc, c.at(), binaryForm(p.Encode()))
+		yjs := h.positionResolve(t, nodeDoc, c.at(), binaryForm(mustEncode(t, p)))
 		if !yjs.found {
 			t.Errorf("%s: yjs resolves to null", c.name)
 
@@ -501,8 +501,8 @@ func TestConcurrentEditsMovePositionsAlike(t *testing.T) {
 
 	at := positionAt{root: "document", key: "body", block: 0}
 
-	anchor := h.positionResolve(t, nodeDoc, at, binaryForm(span.Anchor.Encode()))
-	focus := h.positionResolve(t, nodeDoc, at, binaryForm(span.Focus.Encode()))
+	anchor := h.positionResolve(t, nodeDoc, at, binaryForm(mustEncode(t, span.Anchor)))
+	focus := h.positionResolve(t, nodeDoc, at, binaryForm(mustEncode(t, span.Focus)))
 
 	if !anchor.found || !focus.found {
 		t.Fatal("yjs resolves an end of the range to null")
@@ -555,7 +555,7 @@ func TestDeletedContentResolvesAlike(t *testing.T) {
 
 	at := positionAt{root: "document", key: "body", block: 0}
 
-	yjs := h.positionResolve(t, nodeDoc, at, binaryForm(inside.Encode()))
+	yjs := h.positionResolve(t, nodeDoc, at, binaryForm(mustEncode(t, inside)))
 	if !yjs.found {
 		t.Fatal("yjs resolves a position into deleted content to null")
 	}
@@ -586,7 +586,7 @@ func TestDeletedContentResolvesAlike(t *testing.T) {
 		t.Errorf("Resolve into a deleted block = %v, want ErrStaleNode", err)
 	}
 
-	gone := h.positionResolve(t, nodeDoc, positionAt{block: -1}, binaryForm(inBlock1.Encode()))
+	gone := h.positionResolve(t, nodeDoc, positionAt{block: -1}, binaryForm(mustEncode(t, inBlock1)))
 	if gone.found {
 		t.Errorf("yjs resolves a position into a deleted block as %+v, want null", gone)
 	}
@@ -635,7 +635,7 @@ func TestPositionIntoADeletedTypeWithoutCollection(t *testing.T) {
 		t.Fatalf("apply yjs update: %v", err)
 	}
 
-	yjs := h.positionResolve(t, nodeDoc, positionAt{block: -1}, binaryForm(inBlock1.Encode()))
+	yjs := h.positionResolve(t, nodeDoc, positionAt{block: -1}, binaryForm(mustEncode(t, inBlock1)))
 	if !yjs.found || !yjs.deletedType || yjs.index != 0 {
 		t.Errorf("yjs resolves into the uncollected deleted block as %+v, "+
 			"want offset 0 in a deleted type", yjs)
@@ -766,7 +766,7 @@ func TestArrayPositionsMatchYjs(t *testing.T) {
 		}
 
 		want := h.positionCreate(t, nodeDoc, at, c.index, c.assoc)
-		if got := p.Encode(); !bytes.Equal(got, want.binary) {
+		if got := mustEncode(t, p); !bytes.Equal(got, want.binary) {
 			t.Errorf("array position (%d, %v): binary form = %x, yjs encodes %x",
 				c.index, c.assoc, got, want.binary)
 		}
@@ -794,7 +794,7 @@ func TestArrayPositionsMatchYjs(t *testing.T) {
 			continue
 		}
 
-		yjs := h.positionResolve(t, nodeDoc, at, binaryForm(p.Encode()))
+		yjs := h.positionResolve(t, nodeDoc, at, binaryForm(mustEncode(t, p)))
 		if !yjs.found {
 			t.Errorf("array position %d: yjs resolves to null", i)
 

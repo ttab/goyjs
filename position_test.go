@@ -121,6 +121,18 @@ var positionVectors = []struct {
 	},
 }
 
+// mustEncode is p in the binary form, for a position that has one.
+func mustEncode(t *testing.T, p Position) []byte {
+	t.Helper()
+
+	b, err := p.Encode()
+	if err != nil {
+		t.Fatalf("encode position: %v", err)
+	}
+
+	return b
+}
+
 // withoutHint is p as the binary form carries it: an item anchor
 // alone, or a type anchor unchanged.
 func withoutHint(p Position) Position {
@@ -135,7 +147,7 @@ func TestPositionBinaryFormMatchesYjs(t *testing.T) {
 	for _, v := range positionVectors {
 		want := mustHex(t, v.bytes)
 
-		if got := v.pos.Encode(); !bytes.Equal(got, want) {
+		if got := mustEncode(t, v.pos); !bytes.Equal(got, want) {
 			t.Errorf("%s: Encode = %x, want %x", v.name, got, want)
 		}
 
@@ -154,7 +166,7 @@ func TestPositionBinaryFormMatchesYjs(t *testing.T) {
 			t.Errorf("%s: the binary form kept the type hint", v.name)
 		}
 
-		if re := got.Encode(); !bytes.Equal(re, want) {
+		if re := mustEncode(t, got); !bytes.Equal(re, want) {
 			t.Errorf("%s: re-encode = %x, want %x", v.name, re, want)
 		}
 
@@ -174,7 +186,7 @@ func TestPositionBinaryFormMatchesYjs(t *testing.T) {
 		t.Errorf("anchor without assoc decoded as %+v", p)
 	}
 
-	if got := p.Encode(); !bytes.Equal(got, mustHex(t, "00070600")) {
+	if got := mustEncode(t, p); !bytes.Equal(got, mustHex(t, "00070600")) {
 		t.Errorf("anchor without assoc re-encodes as %x", got)
 	}
 
@@ -322,15 +334,9 @@ func TestZeroPositionNamesNothing(t *testing.T) {
 		t.Error("zero Position marshalled")
 	}
 
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Error("Encode of the zero Position did not panic")
-			}
-		}()
-
-		p.Encode()
-	}()
+	if _, err := p.Encode(); err == nil {
+		t.Error("zero Position encoded")
+	}
 
 	d := New()
 	defer d.Close()
@@ -346,6 +352,64 @@ func TestZeroPositionNamesNothing(t *testing.T) {
 		if errors.Is(err, sentinel) {
 			t.Errorf("Resolve(zero) matches %v", sentinel)
 		}
+	}
+}
+
+// TestEmptyRootNameHasNoJSONForm: yjs omits an empty tname, so a
+// position anchored to a root named "" would marshal anchorless and
+// be refused by every reader. MarshalJSON refuses it where it is
+// caused; the binary form carries the name and round-trips.
+func TestEmptyRootNameHasNoJSONForm(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	if err := d.Write(func(w *WriteTxn) error {
+		d.Text("").Insert(w, 0, "x")
+
+		return nil
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// At the end with AssocAfter the anchor is the type itself.
+	typeAnchored, err := d.Text("").Position(nil, 1, AssocAfter)
+	if err != nil {
+		t.Fatalf("Position: %v", err)
+	}
+
+	if _, err := json.Marshal(typeAnchored); err == nil {
+		t.Error("a type anchor in a root named \"\" marshalled to JSON")
+	}
+
+	back, err := DecodePosition(mustEncode(t, typeAnchored))
+	if err != nil {
+		t.Fatalf("DecodePosition: %v", err)
+	}
+
+	r, err := d.Resolve(nil, back)
+	if err != nil || r.Offset != 1 {
+		t.Errorf("the binary form resolved to %+v, %v; want offset 1", r, err)
+	}
+
+	// An item anchor in the same root marshals: the empty name is only
+	// the hint, and yjs drops it the same way.
+	itemAnchored, err := d.Text("").Position(nil, 0, AssocAfter)
+	if err != nil {
+		t.Fatalf("Position: %v", err)
+	}
+
+	b, err := json.Marshal(itemAnchored)
+	if err != nil {
+		t.Fatalf("an item anchor in a root named \"\" did not marshal: %v", err)
+	}
+
+	var p Position
+	if err := json.Unmarshal(b, &p); err != nil {
+		t.Fatalf("unmarshal %s: %v", b, err)
+	}
+
+	if r, err := d.Resolve(nil, p); err != nil || r.Offset != 0 {
+		t.Errorf("the item anchor resolved to %+v, %v; want offset 0", r, err)
 	}
 }
 

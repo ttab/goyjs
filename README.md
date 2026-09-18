@@ -484,7 +484,10 @@ What a position does not promise:
   differently. `Equal` is yjs's `compareRelativePositions`, hint
   included; two positions that are not `Equal` may resolve to the same
   place. Round trips within one form are byte-stable for everything
-  the pinned yjs emits.
+  the pinned yjs emits. The one position the binary form carries and
+  the JSON form cannot is a type anchor in a root named `""`: yjs
+  omits an empty `tname`, so `MarshalJSON` refuses it rather than
+  emit a position no reader gets an anchor out of.
 - **Root `Y.XmlText` and `Y.XmlElement`** resolve with a `Kind` and a
   `Root()` name and no handle, as they are not addressable by name
   anywhere else in this package. A root learned only from peers'
@@ -627,7 +630,10 @@ the binding refused; see "Writing". `Node.Position`, `Node.Range`,
 position the module refused, matched with `errors.Is` against
 `ErrPositionUnseen`, `ErrStaleNode` and `ErrOutOfRange`; see
 "Positions and ranges". `DecodePosition` and `Position.UnmarshalJSON`
-return plain errors for malformed input.
+return plain errors for malformed input, and `Position.Encode` and
+`Position.MarshalJSON` for a position the form cannot carry: the zero
+`Position` in both, and in the JSON form a position anchored to a root
+named `""` and to nothing else, which yjs would emit anchorless.
 
 Methods that return no error - `StateVectorV1`, `EncodeDiffV1`, the
 readers - panic with the error when the module fails them. Those

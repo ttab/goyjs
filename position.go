@@ -105,8 +105,8 @@ type posID struct {
 // and a caller annotating a span it decided on earlier is annotating
 // the place, not the words.
 //
-// The zero Position names nothing. Encode panics on it, MarshalJSON
-// and Doc.Resolve return an error, and IsZero reports it.
+// The zero Position names nothing. Encode, MarshalJSON and Doc.Resolve
+// return an error for it, and IsZero reports it.
 type Position struct {
 	// Exactly one of item, typeID or tname anchors the position;
 	// when item is set, typeID or tname may also be set as the hint
@@ -150,17 +150,21 @@ func (p Position) Equal(q Position) bool {
 		p.assoc == q.assoc
 }
 
+// errNoAnchor is the refusal every encoder gives the zero Position.
+var errNoAnchor = errors.New("goyjs: encode of a Position that names nothing")
+
 // Encode returns the position in the binary form of yjs's
 // encodeRelativePosition, byte for byte: what a yjs peer decodes with
 // decodeRelativePosition, and what an update or a custom message
 // carries. An item anchor is written without its type hint, as yjs
-// writes it, so DecodePosition(p.Encode()) is p with the hint dropped.
+// writes it, so DecodePosition of the result is p with the hint
+// dropped.
 //
-// Encode panics on the zero Position, which has no encoding; yjs
-// throws for the same case.
-func (p Position) Encode() []byte {
+// The zero Position has no encoding and is an error, as it is for
+// MarshalJSON; yjs throws for the same case.
+func (p Position) Encode() ([]byte, error) {
 	if p.IsZero() {
-		panic("goyjs: encode of a Position that names nothing")
+		return nil, errNoAnchor
 	}
 
 	var e lib0.Encoder
@@ -181,7 +185,7 @@ func (p Position) Encode() []byte {
 
 	e.WriteVarInt(p.assoc)
 
-	return e.Bytes()
+	return e.Bytes(), nil
 }
 
 // DecodePosition reads a position from the binary form of yjs's
@@ -307,10 +311,20 @@ type idJSONIn struct {
 // and the one a yjs peer reads with createRelativePositionFromJSON. An
 // item anchor keeps its type hint here, unlike in the binary form.
 //
-// The zero Position has no JSON form and is an error.
+// The zero Position has no JSON form and is an error. So is a position
+// anchored to a root whose name is the empty string and to nothing
+// else: yjs omits an empty tname, so the form would carry no anchor
+// and no reader - this package's or yjs's - would read a position back
+// out of it. The binary form carries the empty name and is the one to
+// use for such a root; as an item anchor's hint the empty name is
+// dropped, as yjs drops it.
 func (p Position) MarshalJSON() ([]byte, error) {
 	if p.IsZero() {
-		return nil, errors.New("goyjs: encode of a Position that names nothing")
+		return nil, errNoAnchor
+	}
+
+	if !p.hasItem && !p.hasType && p.tname == "" {
+		return nil, errors.New("goyjs: encode position: a root with an empty name has no JSON form, yjs omits an empty tname")
 	}
 
 	out := positionJSON{Assoc: p.assoc}
