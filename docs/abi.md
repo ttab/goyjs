@@ -591,10 +591,17 @@ type     := 0x00 string name                      a root type
   unknown scope, a name that is not UTF-8, a client ID outside the
   53-bit range, or a position into a map. `OUT_OF_RANGE` when the
   offset in a text falls between the two units of a surrogate pair,
-  which only a position anchored inside a pair by a producer without
-  this binding's check can produce; a peer's own split of a pair
-  leaves two lone one-unit surrogates that an offset sits between
-  legitimately.
+  which a position anchored inside a pair by a producer without this
+  binding's check produces. A peer that inserts inside a pair does
+  not produce one: yrs integrates that update with the pair intact
+  and the inserted text after it, where yjs holds two lone surrogates
+  with the text between them, so from then on the two documents hold
+  different content in a different order - the divergence "Batch
+  encoding" describes from the writing side - and a position anchored
+  past the split resolves to different offsets on the two sides, as
+  everything about the two documents differs. The module reports each
+  document faithfully; nothing in the position path can reconcile
+  them.
 - Undone deletions are not followed. yjs's resolver follows
   `item.redone` unless told not to; `redone` is set only by an
   `UndoManager` on the document that performed the redo and never
@@ -632,5 +639,6 @@ brings the module to a little over 400 KB.
 
 The crate's own tests (`rust/src/tests.rs`) run natively against yrs
 with `cargo test` in the same image; they check the encodings, the
-write path and the position exports. Wire compatibility with the reference yjs is proven by the
-Go conformance suite against the built module.
+write path and the position exports. Wire compatibility with the
+reference yjs is proven by the Go conformance suite against the built
+module.

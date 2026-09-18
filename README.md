@@ -416,7 +416,12 @@ apart:
   way.
 - **`ErrOutOfRange`** - the offset falls inside a surrogate pair, which
   only a position created there by a producer without this package's
-  check can produce.
+  check can produce. A peer that types inside a pair does not produce
+  it: yrs integrates that edit with the pair intact and the text after
+  it, where yjs holds the split, so the two documents differ from then
+  on and a position resolves to different offsets on the two sides, as
+  everything else about them does. This package reports its own
+  document faithfully and cannot reconcile the two.
 - **A deleted unit is not an error.** The position collapses to where
   the unit was, under either association, and `Resolved.Deleted` says
   so: the place still resolves, the content it named is gone.
