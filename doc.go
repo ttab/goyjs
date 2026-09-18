@@ -2,9 +2,13 @@
 // WebAssembly and run under wazero, so the package is pure Go to its
 // consumers. The scope is what a Yjs participant needs on the server
 // side: Y.Doc lifecycle, update apply and encode in lib0 v1 and v2,
-// state vectors and diffs, a read-only walk over YMap and YArray for
-// materialising a document into something else, writes of strings,
-// maps and arrays into root types, and the awareness protocol.
+// state vectors and diffs, a read-only walk over the document - YMap
+// and YArray entries, and the rich types as deltas, attributes and
+// children - writes of strings, maps and arrays into root types, and
+// the awareness protocol.
+//
+// Every index and length on a text is in UTF-16 code units, the unit
+// yjs counts; UTF16Len measures a Go string in it.
 //
 // One wasm instance serves one Doc. The instance is single-threaded,
 // so every call into it goes through the Doc's mutex; goroutines may

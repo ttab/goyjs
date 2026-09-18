@@ -61,11 +61,13 @@ const (
 	opDelete byte = 3
 )
 
-// decodeTree reads one encoded value. The buffer comes from the module
-// the binding shipped with, so a malformed tree is a bug on one side or
-// the other, never data; the error exists to name that bug.
-func decodeTree(buf []byte) (Value, error) {
-	dec := treeDecoder{d: lib0.NewDecoder(buf)}
+// decodeTree reads one encoded value exported from doc. The buffer
+// comes from the module the binding shipped with, so a malformed tree
+// is a bug on one side or the other, never data; the error exists to
+// name that bug. Every shared type in the tree is stamped with doc so
+// the Node handle obtained from it can read the type again.
+func decodeTree(buf []byte, doc *Doc) (Value, error) {
+	dec := treeDecoder{d: lib0.NewDecoder(buf), doc: doc}
 
 	v, err := dec.value()
 	if err != nil {
@@ -80,7 +82,8 @@ func decodeTree(buf []byte) (Value, error) {
 }
 
 type treeDecoder struct {
-	d *lib0.Decoder
+	d   *lib0.Decoder
+	doc *Doc
 }
 
 func (t *treeDecoder) byte() (byte, error) {
@@ -186,7 +189,8 @@ func (t *treeDecoder) value() (Value, error) {
 
 		return Value{kind: KindJSONMap, dict: entries}, nil
 	case tagArray:
-		if err := t.ref(); err != nil {
+		r, err := t.ref()
+		if err != nil {
 			return Value{}, err
 		}
 
@@ -195,9 +199,10 @@ func (t *treeDecoder) value() (Value, error) {
 			return Value{}, err
 		}
 
-		return Value{kind: KindArray, list: items}, nil
+		return Value{kind: KindArray, doc: t.doc, ref: r, list: items}, nil
 	case tagMap:
-		if err := t.ref(); err != nil {
+		r, err := t.ref()
+		if err != nil {
 			return Value{}, err
 		}
 
@@ -206,33 +211,25 @@ func (t *treeDecoder) value() (Value, error) {
 			return Value{}, err
 		}
 
-		return Value{kind: KindMap, dict: entries}, nil
-	case tagText, tagXMLText:
-		s, err := t.richText()
-		if err != nil {
-			return Value{}, err
-		}
-
-		kind := map[byte]Kind{tagText: KindText, tagXMLText: KindXMLText}[tag]
-
-		return Value{kind: kind, str: s}, nil
+		return Value{kind: KindMap, doc: t.doc, ref: r, dict: entries}, nil
+	case tagText:
+		return t.richText(KindText)
+	case tagXMLText:
+		return t.richText(KindXMLText)
 	case tagXMLElem:
-		s, err := t.xmlElement()
+		return t.xmlElement()
+	case tagXMLFrag:
+		r, err := t.ref()
 		if err != nil {
 			return Value{}, err
 		}
 
-		return Value{kind: KindXMLElem, str: s}, nil
-	case tagXMLFrag:
-		if err := t.ref(); err != nil {
+		children, err := t.list()
+		if err != nil {
 			return Value{}, err
 		}
 
-		if _, err := t.list(); err != nil {
-			return Value{}, err
-		}
-
-		return Value{kind: KindXMLFrag}, nil
+		return Value{kind: KindXMLFrag, doc: t.doc, ref: r, children: children}, nil
 	case tagDoc:
 		return Value{kind: KindDoc}, nil
 	case tagWeak:
@@ -242,124 +239,160 @@ func (t *treeDecoder) value() (Value, error) {
 	}
 }
 
-// ref reads a shared type's identity. A Value carries the rendered
-// string of a rich type and the contents of a container; refs,
-// attributes, deltas and children are read to find the end of the
-// payload and dropped.
-func (t *treeDecoder) ref() error {
+// ref reads a shared type's identity: the root marker, or the ID of
+// the item holding it.
+func (t *treeDecoder) ref() (ref, error) {
 	marker, err := t.byte()
 	if err != nil {
-		return err
+		return ref{}, err
 	}
 
 	switch marker {
 	case refRoot:
-		return nil
+		return ref{}, nil
 	case refNested:
-		if _, err := t.d.ReadVarUint(); err != nil {
-			return err
+		client, err := t.d.ReadVarUint()
+		if err != nil {
+			return ref{}, err
 		}
 
-		if _, err := t.d.ReadVarUint(); err != nil {
-			return err
+		clock, err := t.d.ReadVarUint()
+		if err != nil {
+			return ref{}, err
 		}
 
-		return nil
+		if clock > math.MaxUint32 {
+			return ref{}, fmt.Errorf("ref clock %d exceeds u32", clock)
+		}
+
+		return ref{nested: true, client: client, clock: uint32(clock)}, nil
 	default:
-		return fmt.Errorf("unknown ref marker %d", marker)
+		return ref{}, fmt.Errorf("unknown ref marker %d", marker)
 	}
 }
 
 // richText reads the payload TEXT and XML_TEXT share - ref, rendered
-// string, UTF-16 length, node attributes, delta - and returns the
-// rendered string.
-func (t *treeDecoder) richText() (string, error) {
-	if err := t.ref(); err != nil {
-		return "", err
+// string, UTF-16 length, node attributes, delta - into a Value of the
+// given kind.
+func (t *treeDecoder) richText(kind Kind) (Value, error) {
+	r, err := t.ref()
+	if err != nil {
+		return Value{}, err
 	}
 
 	s, err := t.d.ReadVarString()
 	if err != nil {
-		return "", err
+		return Value{}, err
 	}
 
-	if _, err := t.d.ReadVarUint(); err != nil {
-		return "", err
+	n, err := t.d.ReadVarUint()
+	if err != nil {
+		return Value{}, err
 	}
 
-	if _, err := t.dict(); err != nil {
-		return "", err
+	if n > math.MaxUint32 {
+		return Value{}, fmt.Errorf("text length %d exceeds u32", n)
 	}
 
-	if err := t.delta(); err != nil {
-		return "", err
+	attrs, err := t.dict()
+	if err != nil {
+		return Value{}, err
 	}
 
-	return s, nil
+	runs, err := t.delta()
+	if err != nil {
+		return Value{}, err
+	}
+
+	return Value{
+		kind: kind, doc: t.doc, ref: r,
+		str: s, length: int(n), attrs: attrs, delta: runs,
+	}, nil
 }
 
-// xmlElement reads an XML_ELEM payload - ref, rendered string, tag,
-// node attributes, children - and returns the rendered string.
-func (t *treeDecoder) xmlElement() (string, error) {
-	if err := t.ref(); err != nil {
-		return "", err
+// xmlElement reads an XML_ELEM payload: ref, rendered string, tag,
+// node attributes, children.
+func (t *treeDecoder) xmlElement() (Value, error) {
+	r, err := t.ref()
+	if err != nil {
+		return Value{}, err
 	}
 
 	s, err := t.d.ReadVarString()
 	if err != nil {
-		return "", err
+		return Value{}, err
 	}
 
-	if _, err := t.d.ReadVarString(); err != nil {
-		return "", err
+	tag, err := t.d.ReadVarString()
+	if err != nil {
+		return Value{}, err
 	}
 
-	if _, err := t.dict(); err != nil {
-		return "", err
+	attrs, err := t.dict()
+	if err != nil {
+		return Value{}, err
 	}
 
-	if _, err := t.list(); err != nil {
-		return "", err
+	children, err := t.list()
+	if err != nil {
+		return Value{}, err
 	}
 
-	return s, nil
+	return Value{
+		kind: KindXMLElem, doc: t.doc, ref: r,
+		str: s, tag: tag, attrs: attrs, children: children,
+	}, nil
 }
 
 // delta reads an exported delta: runs and embeds, each followed by its
 // format attributes. Retain and delete are input-only and refused.
-func (t *treeDecoder) delta() error {
+func (t *treeDecoder) delta() ([]Run, error) {
 	n, err := t.count()
 	if err != nil {
-		return err
+		return nil, err
 	}
+
+	runs := make([]Run, 0, n)
 
 	for i := 0; i < n; i++ {
 		op, err := t.byte()
 		if err != nil {
-			return err
+			return nil, err
 		}
+
+		var run Run
 
 		switch op {
 		case opText:
-			if _, err := t.d.ReadVarString(); err != nil {
-				return err
+			s, err := t.d.ReadVarString()
+			if err != nil {
+				return nil, err
 			}
+
+			run.Text = s
 		case opEmbed:
-			if _, err := t.value(); err != nil {
-				return err
+			v, err := t.value()
+			if err != nil {
+				return nil, err
 			}
+
+			run.Embed = &v
 		case opRetain, opDelete:
-			return fmt.Errorf("delta op %d is input-only and cannot appear in an export", op)
+			return nil, fmt.Errorf("delta op %d is input-only and cannot appear in an export", op)
 		default:
-			return fmt.Errorf("unknown delta op %d", op)
+			return nil, fmt.Errorf("unknown delta op %d", op)
 		}
 
-		if _, err := t.dict(); err != nil {
-			return err
+		attrs, err := t.dict()
+		if err != nil {
+			return nil, err
 		}
+
+		run.Attributes = attrs
+		runs = append(runs, run)
 	}
 
-	return nil
+	return runs, nil
 }
 
 func (t *treeDecoder) list() ([]Value, error) {

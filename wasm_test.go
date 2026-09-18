@@ -122,6 +122,20 @@ func TestAbsentRootReadsEmptyAndCreatesNothing(t *testing.T) {
 		return false
 	})
 
+	text, ok := d.Text("nor-this").Value(txn)
+	if !ok || text.Kind() != KindText || text.Len() != 0 || len(text.Delta()) != 0 {
+		t.Errorf("absent text: ok=%v kind=%s len=%d runs=%d", ok, text.Kind(), text.Len(), len(text.Delta()))
+	}
+
+	if s, ok := text.RichString(); !ok || s != "" {
+		t.Errorf("absent text RichString = %q, %v; want \"\", true", s, ok)
+	}
+
+	frag, ok := d.XMLFragment("nor-that").Value(txn)
+	if !ok || frag.Kind() != KindXMLFrag || len(frag.Children()) != 0 {
+		t.Errorf("absent fragment: ok=%v kind=%s children=%d", ok, frag.Kind(), len(frag.Children()))
+	}
+
 	txn.Commit()
 
 	if after := d.StateVectorV1(); !bytes.Equal(before, after) {
@@ -456,7 +470,7 @@ func TestTreeDecoderScalars(t *testing.T) {
 	e.WriteVarString("s")
 	e.WriteBytes([]byte{tagXMLFrag, refRoot, 0})
 
-	v, err := decodeTree(e.Bytes())
+	v, err := decodeTree(e.Bytes(), nil)
 	if err != nil {
 		t.Fatalf("decodeTree: %v", err)
 	}
@@ -509,8 +523,10 @@ func TestTreeDecoderScalars(t *testing.T) {
 
 // TestTreeDecoderRichPayloads walks the payloads of the rich tags -
 // ref, rendered string, length, attributes, delta, tag and children -
-// and checks that the decoder lands at the end of each and reports the
-// rendered string, which is what RichString answers from.
+// and checks that the decoder lands at the end of each and surfaces
+// every part through the Value accessors: the rendering RichString
+// answers from, the refs a Node addresses by, the attributes, the
+// delta and the children.
 func TestTreeDecoderRichPayloads(t *testing.T) {
 	var e lib0.Encoder
 
@@ -540,7 +556,7 @@ func TestTreeDecoderRichPayloads(t *testing.T) {
 	e.WriteBytes([]byte{tagBool, 1})
 	e.WriteBytes([]byte{opEmbed, tagJSONMap, 0, 0})
 
-	v, err := decodeTree(e.Bytes())
+	v, err := decodeTree(e.Bytes(), nil)
 	if err != nil {
 		t.Fatalf("decodeTree: %v", err)
 	}
@@ -551,6 +567,68 @@ func TestTreeDecoderRichPayloads(t *testing.T) {
 
 	if _, ok := v.RichString(); ok {
 		t.Error("RichString reported a string form for KindXMLFrag; want false")
+	}
+
+	// The structure decoded, level by level.
+	if v.Node() == nil || v.Node().ref.nested {
+		t.Errorf("fragment Node = %+v, want a root handle", v.Node())
+	}
+
+	if len(v.Children()) != 1 {
+		t.Fatalf("fragment has %d children, want 1", len(v.Children()))
+	}
+
+	elem := v.Children()[0]
+	if elem.Kind() != KindXMLElem || elem.Tag() != "p" {
+		t.Fatalf("child kind=%s tag=%q, want xml_elem p", elem.Kind(), elem.Tag())
+	}
+
+	if elem.Node().ref != (ref{nested: true, client: 7, clock: 3}) {
+		t.Errorf("element ref = %+v, want (7, 3)", elem.Node().ref)
+	}
+
+	if id, ok := elem.Attribute("id"); !ok || id.String() != "x" {
+		t.Errorf("element id = %q, %v; want x", id.String(), ok)
+	}
+
+	if len(elem.Children()) != 1 {
+		t.Fatalf("element has %d children, want 1", len(elem.Children()))
+	}
+
+	text := elem.Children()[0]
+	if text.Kind() != KindXMLText || text.Len() != 3 || len(text.Attributes()) != 0 {
+		t.Fatalf("text kind=%s len=%d attrs=%d", text.Kind(), text.Len(), len(text.Attributes()))
+	}
+
+	if text.Node().ref != (ref{nested: true, client: 7, clock: 4}) {
+		t.Errorf("text ref = %+v, want (7, 4)", text.Node().ref)
+	}
+
+	runs := text.Delta()
+	if len(runs) != 2 {
+		t.Fatalf("text has %d runs, want 2", len(runs))
+	}
+
+	if runs[0].Text != "hi" || runs[0].Embed != nil || !runs[0].Attributes["bold"].Bool() {
+		t.Errorf("run 0 = %+v, want bold \"hi\"", runs[0])
+	}
+
+	if runs[1].Text != "" || runs[1].Embed == nil || runs[1].Embed.Kind() != KindJSONMap ||
+		len(runs[1].Attributes) != 0 {
+		t.Errorf("run 1 = %+v, want an unformatted json_map embed", runs[1])
+	}
+
+	// The rich accessors are kind-guarded like the others.
+	if elem.Delta() != nil || elem.Len() != 0 || text.Tag() != "" || text.Children() != nil {
+		t.Error("rich accessors answered for kinds they do not belong to")
+	}
+
+	if v.Attributes() != nil || v.Delta() != nil {
+		t.Error("KindXMLFrag answered Attributes or Delta")
+	}
+
+	if (Value{kind: KindMap}).Node() != nil || (Value{kind: KindString}).Node() != nil {
+		t.Error("Node returned a handle for a non-rich kind")
 	}
 
 	// The same element on its own, so its rendering is observable.
@@ -565,7 +643,7 @@ func TestTreeDecoderRichPayloads(t *testing.T) {
 	single.WriteVarString("plain")
 	single.WriteVarUint(0)
 
-	tv, err := decodeTree(single.Bytes())
+	tv, err := decodeTree(single.Bytes(), nil)
 	if err != nil {
 		t.Fatalf("decodeTree(text): %v", err)
 	}
@@ -594,7 +672,7 @@ func TestTreeDecoderRejectsCorruption(t *testing.T) {
 	}
 
 	for name, buf := range cases {
-		if _, err := decodeTree(buf); err == nil {
+		if _, err := decodeTree(buf, nil); err == nil {
 			t.Errorf("%s: decoded without error", name)
 		}
 	}

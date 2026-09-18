@@ -37,10 +37,12 @@ const (
 	codeOutOfRange      = 7
 )
 
-// Root kind argument to export.
+// Root kind argument to export: the four kinds yrs can name.
 const (
-	rootMap   rootKind = 0
-	rootArray rootKind = 1
+	rootMap     rootKind = 0
+	rootArray   rootKind = 1
+	rootText    rootKind = 2
+	rootXMLFrag rootKind = 3
 )
 
 type rootKind uint32
@@ -137,7 +139,7 @@ var exportNames = []string{
 	"doc_new", "doc_destroy", "doc_client_id",
 	"apply_v1", "apply_v2",
 	"state_vector", "encode_state_v1", "encode_state_v2", "diff_v1", "diff_v2",
-	"export", "map_set", "map_delete", "array_push",
+	"export", "export_ref", "map_set", "map_delete", "array_push",
 	"last_error_code", "last_error",
 }
 
@@ -231,7 +233,7 @@ type instance struct {
 	docNew, docDestroy, docClientID                           api.Function
 	applyV1, applyV2                                          api.Function
 	stateVector, encodeStateV1, encodeStateV2, diffV1, diffV2 api.Function
-	export, mapSet, mapDelete, arrayPush                      api.Function
+	export, exportRef, mapSet, mapDelete, arrayPush           api.Function
 	lastErrorCode, lastError                                  api.Function
 }
 
@@ -273,6 +275,7 @@ func newInstance(clientID uint64) (*instance, error) {
 	in.diffV1 = mod.ExportedFunction("diff_v1")
 	in.diffV2 = mod.ExportedFunction("diff_v2")
 	in.export = mod.ExportedFunction("export")
+	in.exportRef = mod.ExportedFunction("export_ref")
 	in.mapSet = mod.ExportedFunction("map_set")
 	in.mapDelete = mod.ExportedFunction("map_delete")
 	in.arrayPush = mod.ExportedFunction("array_push")

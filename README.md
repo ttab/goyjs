@@ -10,9 +10,11 @@ participant needs on the server side:
 - Y.Doc lifecycle.
 - Apply and encode updates in lib0 v1 and v2; state vectors and diffs
   for delta sync.
-- A read-only walk over `YMap` and `YArray` for materialising a Y.Doc
-  into something else, with rich types (`YText`, `YXml*`) rendered to
-  strings best-effort.
+- A read-only walk over the document: `YMap` and `YArray` entries,
+  and the rich types in full - a `YText` or `YXmlText` as the delta
+  yjs's `toDelta()` yields, embedded nodes and attributes included, a
+  `YXmlElement` or `YXmlFragment` as tag, attributes and children -
+  alongside the rendered string of each.
 - Writes of strings, nested maps and arrays into root types, enough to
   seed a document or drive a test.
 - The Yjs awareness protocol, in pure Go, wire-compatible with
@@ -28,9 +30,18 @@ through its Go API and checks the bytes against the reference `yjs` and
 
 Things worth knowing before you build on it:
 
-- **Writes cover strings, maps and arrays.** Numbers and booleans are
-  readable but not writable. The tree encoding carries the tags for
-  them, so adding them is Go-side work with no ABI change.
+- **Writes cover strings, maps and arrays.** Numbers, booleans and
+  the rich types are readable but not writable. The module's batch
+  export carries the ops for all of them - text insert, delete,
+  format and apply-delta, node attributes, child insertion - so
+  adding them is Go-side work with no ABI change; see
+  [`docs/abi.md`](docs/abi.md), "Batch encoding".
+- **Every index and length on a text is in UTF-16 code units**, the
+  unit yjs counts: an embedded node is one unit, a character outside
+  the Basic Multilingual Plane is two. `Value.Len` reports it and
+  `UTF16Len` measures a Go string in it. An index computed from
+  `len(s)` on a Go string is wrong as soon as the text holds a
+  non-ASCII character.
 - **There is no write transaction and no origin.** Each write is atomic
   on its own; a sequence of them is a sequence of yrs transactions. The
   module's exports allow both, so both can arrive later — see
@@ -109,7 +120,14 @@ make test
 newline-delimited JSON. Each test exchanges updates and state vectors
 between a real `yjs` Doc and a Go `Doc` and checks that content
 converges - maps, arrays, nested structures, v1 and v2 encoding, YText
-transport, concurrent edits, bulk updates. `write_test.go` covers the
+transport, concurrent edits, bulk updates. `rich_read_test.go` holds the rich read surface to
+yjs: the delta, attributes and UTF-16 length Go reports for a
+`Y.XmlText` of embedded blocks with attributes, marks and an inline
+node equal what `toDelta()`, `getAttributes()` and `length` report,
+a `Node` handle re-reads a block by identity after peers have edited
+around it and reports it gone after they delete it, and the rendered
+strings of a formatted `Y.XmlText` and a `Y.XmlElement` equal yjs's
+`toString()`. `write_test.go` covers the
 other direction: nested `Input` values written in Go and applied on the
 Node side read back as the same `Y.Map` and `Y.Array` structure.
 `awareness_test.go` runs the same way against `y-protocols/awareness`.
@@ -145,6 +163,23 @@ root.ForEach(txn, func(key string, v goyjs.Value) bool {
     // ...
     return true
 })
+
+// Read a rich value the way a yjs client does with toDelta(): a
+// Y.XmlText whose runs are embedded Y.XmlText blocks carrying their
+// properties as attributes.
+body, _ := root.Get(txn, "body")          // KindXMLText
+for _, run := range body.Delta() {
+    if run.Embed == nil {
+        _ = run.Text                      // a text run; run.Attributes are its marks
+        continue
+    }
+    block := *run.Embed                   // KindXMLText, whole subtree
+    id, _ := block.Attribute("id")
+    _ = block.Len()                       // UTF-16 code units
+    handle := block.Node()                // addresses the block by identity
+    _ = id
+    _ = handle
+}
 ```
 
 ## Transaction model
@@ -157,16 +192,50 @@ A `ReadTxn` holds the mutex until `Commit`, which is what makes it a
 consistent view: nothing can change the document while one is open.
 It is also a cache. The first read of a root under a transaction
 exports that root's whole subtree from the module in one call; every
-read after it - nested maps and arrays included - is Go memory
-access. A `Value` is a snapshot of the subtree it was read from, and
-stays valid after the transaction is committed and after the `Doc` is
-closed. Nothing crosses to the module for a transaction: each export
-opens and commits its own yrs transaction.
+read after it - nested maps and arrays, embedded nodes, attributes
+and children included - is Go memory access. A `Value` is a snapshot
+of the subtree it was read from, and stays valid after the
+transaction is committed and after the `Doc` is closed. Nothing
+crosses to the module for a transaction: each export opens and
+commits its own yrs transaction.
 
-`Doc.Map(name)` and `Doc.Array(name)` are handles and touch nothing, so
-they can be called with a `ReadTxn` open or without one. Reading a root
-the document has never seen yields an empty container and creates
-nothing.
+`Doc.Map(name)`, `Doc.Array(name)`, `Doc.Text(name)` and
+`Doc.XMLFragment(name)` are handles and touch nothing, so they can be
+called with a `ReadTxn` open or without one. Reading a root the
+document has never seen yields an empty value of its kind and creates
+nothing. A root `Y.XmlText` or `Y.XmlElement`, which yjs allows and
+yrs cannot name, is not addressable by name; it is reached through
+the value that holds it.
+
+### Rich values and nodes
+
+A `KindText` or `KindXMLText` value carries its content as a delta -
+`Value.Delta()`, a slice of `Run`, each a text run or an embedded
+value with the format attributes in force over it, packed as yjs's
+`toDelta()` packs them - together with `Len()` in UTF-16 code units
+and the node attributes yjs's `getAttributes()` returns. An embedded
+shared type carries its whole subtree, so a text whose blocks are
+nested `Y.XmlText` nodes reads whole in one export. A `KindXMLElem`
+value carries `Tag()`, `Attributes()` and `Children()`; a
+`KindXMLFrag` value carries `Children()`. `RichString()` still answers
+the rendered string of a text or element from the same bytes.
+
+The two attribute maps have different value domains, because yjs
+stores them differently: a node attribute may hold any kind, shared
+types included, while a `Run`'s format attributes are always JSON
+kinds.
+
+`Value.Node()` returns a `Node`, a handle to the shared type the value
+was read from. A nested node is addressed by the Yjs ID of the item
+holding it, not by its position, so the handle keeps naming the same
+block while peers insert and delete around it - the equivalent of a
+yjs client holding the `Y.XmlText` object itself. `Node.Value(txn)`
+reads the node's current subtree under a later transaction, from the
+transaction's cache or through one `export_ref` call, and reports
+`ok == false` when the node is gone: deleted by a peer, or replaced by
+a lost concurrent create. That is a normal outcome of concurrent
+editing, and the response is to re-read the parent. A root node is
+never gone.
 
 `Array.Len()` takes no transaction. On a nested array it reads the
 snapshot; on a root array it reads through the `Doc`'s open `ReadTxn`

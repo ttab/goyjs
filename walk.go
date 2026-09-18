@@ -21,13 +21,18 @@ const (
 	KindJSONMap
 	KindArray   // YArray shared type.
 	KindMap     // YMap shared type.
-	KindText    // YText shared type; RichString renders it.
-	KindXMLElem // YXmlElement shared type; RichString renders it.
-	KindXMLText // YXmlText shared type; RichString renders it.
-	KindXMLFrag // YXmlFragment shared type (opaque).
+	KindText    // YText shared type: Delta, Len, Attributes; RichString renders it.
+	KindXMLElem // YXmlElement shared type: Tag, Attributes, Children; RichString renders it.
+	KindXMLText // YXmlText shared type: Delta, Len, Attributes; RichString renders it.
+	KindXMLFrag // YXmlFragment shared type: Children.
 	KindDoc     // Subdocument (opaque).
 	KindWeak    // YWeakLink (opaque).
 )
+
+// isNode reports whether the kind is one a Node addresses.
+func (k Kind) isNode() bool {
+	return k == KindText || k == KindXMLText || k == KindXMLElem || k == KindXMLFrag
+}
 
 // String returns the constant's name without the Kind prefix, lower
 // cased: "map", "xml_elem", "json_array". A consumer's error messages
@@ -74,11 +79,13 @@ func (k Kind) String() string {
 }
 
 // Value is one node of an exported document tree. It is a plain Go
-// value: scalars are copied, and a shared container (KindMap,
-// KindArray) carries its whole subtree, decoded, so the Map or Array
-// obtained from it reads Go memory and makes no further call into the
-// module. A Value stays valid after its ReadTxn is committed and after
-// the Doc is closed; it is a snapshot, not a view.
+// value: scalars are copied, and a shared type carries its whole
+// subtree, decoded - a container its entries or elements, a text its
+// delta and attributes, an XML node its attributes and children - so
+// the Map, Array or delta obtained from it reads Go memory and makes
+// no further call into the module. A Value stays valid after its
+// ReadTxn is committed and after the Doc is closed; it is a snapshot,
+// not a view. Node is how a shared type is read again.
 type Value struct {
 	kind  Kind
 	bool  bool
@@ -93,6 +100,22 @@ type Value struct {
 	// the entries of KindJSONMap and KindMap; kind says which.
 	list []Value
 	dict map[string]Value
+
+	// The identity of a shared type: the Doc it was read from, the
+	// ID of the item holding it, and - for the value a root export
+	// returned - the root's kind and name.
+	doc  *Doc
+	ref  ref
+	root rootRef
+
+	// The structure of the rich kinds. length and delta belong to
+	// KindText and KindXMLText, tag to KindXMLElem, children to
+	// KindXMLElem and KindXMLFrag, attrs to all but KindXMLFrag.
+	length   int
+	attrs    map[string]Value
+	delta    []Run
+	tag      string
+	children []Value
 }
 
 // Kind reports the value's shape.
@@ -163,10 +186,98 @@ func (v Value) Array() *Array {
 	return &Array{items: v.list}
 }
 
+// Node returns a handle to the shared type the value was read from,
+// for KindText, KindXMLText, KindXMLElem and KindXMLFrag, and nil for
+// every other kind. The handle addresses the node by identity - the
+// ID of the item holding it - so it keeps naming the same node under
+// later transactions, whatever peers insert or delete around it; a
+// root value's handle names the root.
+func (v Value) Node() *Node {
+	if !v.kind.isNode() {
+		return nil
+	}
+
+	return &Node{doc: v.doc, root: v.root, ref: v.ref}
+}
+
+// Delta returns the text's content as a delta, for KindText and
+// KindXMLText, and nil for every other kind. It is what yjs's
+// toDelta() yields for the same text: runs in document order, each a
+// text run or an embedded value with the format attributes in force
+// over it. An embedded shared type carries its own subtree, so a text
+// whose blocks are nested YXmlText nodes reads whole in one call.
+func (v Value) Delta() []Run {
+	if v.kind != KindText && v.kind != KindXMLText {
+		return nil
+	}
+
+	return v.delta
+}
+
+// Len returns the text's length in UTF-16 code units, for KindText and
+// KindXMLText, and 0 for every other kind. It is what yjs reports as
+// the text's length: an embedded value counts as one unit, a
+// character outside the Basic Multilingual Plane as two. It is the
+// unit every index in this package counts; UTF16Len measures a Go
+// string in it.
+func (v Value) Len() int {
+	if v.kind != KindText && v.kind != KindXMLText {
+		return 0
+	}
+
+	return v.length
+}
+
+// Attributes returns the node's attributes - what yjs's getAttributes
+// returns - for KindText, KindXMLText and KindXMLElem, and nil for
+// every other kind. Unlike the format attributes on a Run, a node
+// attribute may hold any kind, shared types included, because yjs
+// stores them the way it stores map entries. The map is the Value's
+// own; do not modify it.
+func (v Value) Attributes() map[string]Value {
+	if v.kind != KindText && v.kind != KindXMLText && v.kind != KindXMLElem {
+		return nil
+	}
+
+	return v.attrs
+}
+
+// Attribute returns one node attribute and true, or a zero Value and
+// false when the node has no such attribute or the kind has no
+// attributes. See Attributes.
+func (v Value) Attribute(key string) (Value, bool) {
+	a, ok := v.Attributes()[key]
+
+	return a, ok
+}
+
+// Tag returns the element's tag name, for KindXMLElem, and "" for
+// every other kind.
+func (v Value) Tag() string {
+	if v.kind != KindXMLElem {
+		return ""
+	}
+
+	return v.tag
+}
+
+// Children returns the node's children in document order, for
+// KindXMLElem and KindXMLFrag, and nil for every other kind. Each
+// child is a KindXMLText, KindXMLElem or KindXMLFrag value carrying
+// its own subtree.
+func (v Value) Children() []Value {
+	if v.kind != KindXMLElem && v.kind != KindXMLFrag {
+		return nil
+	}
+
+	return v.children
+}
+
 // RichString renders the string content of a rich shared-type value
-// and reports true: YText and YXmlText yield their plain text,
-// YXmlElement its serialised XML. For every other kind - including
-// KindString, whose payload is String - it returns ("", false).
+// and reports true: YText yields its plain text, YXmlText its text
+// with formatting as tags, YXmlElement its serialised XML. For every
+// other kind - including KindString, whose payload is String, and
+// KindXMLFrag, which has no rendering - it returns ("", false).
 //
 // It takes no transaction, unlike the readers on Map and Array: the
 // module rendered the text during the export that produced the Value,
@@ -186,9 +297,10 @@ func (v Value) RichString() (string, bool) {
 
 // ReadTxn is a consistent read view of a Doc. It holds the document's
 // mutex until Commit, so nothing can change underneath it, and it
-// caches each root it exports: the first read of a root fetches the
-// whole subtree in one call into the module, and every read after that
-// - nested maps and arrays included - is Go memory access.
+// caches each root and each nested node it exports: the first read
+// fetches the whole subtree in one call into the module, and every
+// read after that - nested maps, arrays and embedded nodes included -
+// is Go memory access.
 //
 // Nothing crosses to the module for a ReadTxn; each export opens and
 // commits its own yrs transaction. The type is the binding's mutex
@@ -201,6 +313,7 @@ type ReadTxn struct {
 	// may look the cache up concurrently.
 	mu    sync.Mutex
 	roots map[rootRef]Value
+	nodes map[ref]Value
 	open  bool
 }
 
@@ -223,7 +336,12 @@ func (d *Doc) NewReadTxn() *ReadTxn {
 		panic("goyjs: use of a closed Doc")
 	}
 
-	t := &ReadTxn{doc: d, roots: make(map[rootRef]Value), open: true}
+	t := &ReadTxn{
+		doc:   d,
+		roots: make(map[rootRef]Value),
+		nodes: make(map[ref]Value),
+		open:  true,
+	}
 	d.reading.Store(t)
 
 	return t
@@ -277,14 +395,33 @@ func (t *ReadTxn) tryRoot(kind rootKind, name string) (Value, bool) {
 		return v, true
 	}
 
-	v := t.doc.live().exportRoot(kind, name)
+	v := t.doc.live().exportRoot(t.doc, kind, name)
 	t.roots[ref] = v
 
 	return v, true
 }
 
+// tryNode is tryRoot for a nested node addressed by ref.
+func (t *ReadTxn) tryNode(r ref) (Value, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if !t.open {
+		return Value{}, false
+	}
+
+	if v, ok := t.nodes[r]; ok {
+		return v, true
+	}
+
+	v := t.doc.live().exportNode(t.doc, r)
+	t.nodes[r] = v
+
+	return v, true
+}
+
 // exportRoot fetches a root's whole subtree. The caller holds txMu.
-func (in *instance) exportRoot(kind rootKind, name string) Value {
+func (in *instance) exportRoot(doc *Doc, kind rootKind, name string) Value {
 	op := "export"
 
 	ptr, n, err := in.putString(name)
@@ -300,13 +437,40 @@ func (in *instance) exportRoot(kind rootKind, name string) Value {
 		panic(err)
 	}
 
-	v, err := decodeTree(buf)
+	v, err := decodeTree(buf, doc)
 	if err != nil {
 		panic(err)
 	}
 
-	if want := map[rootKind]Kind{rootMap: KindMap, rootArray: KindArray}[kind]; v.kind != want {
+	want := map[rootKind]Kind{
+		rootMap:     KindMap,
+		rootArray:   KindArray,
+		rootText:    KindText,
+		rootXMLFrag: KindXMLFrag,
+	}[kind]
+
+	if v.kind != want {
 		panic(fmt.Sprintf("goyjs: export of root %q returned kind %s, want %s", name, v.kind, want))
+	}
+
+	v.root = rootRef{kind: kind, name: name}
+
+	return v
+}
+
+// exportNode fetches the subtree of the nested type the ref names, or
+// a KindUndefined value when the document does not hold it, holds a
+// scalar under that ID, or has deleted it. The caller holds txMu.
+func (in *instance) exportNode(doc *Doc, r ref) Value {
+	buf, err := in.buffer("export_ref", in.exportRef,
+		uint64(in.handle), r.client, uint64(r.clock))
+	if err != nil {
+		panic(err)
+	}
+
+	v, err := decodeTree(buf, doc)
+	if err != nil {
+		panic(err)
 	}
 
 	return v
@@ -340,7 +504,39 @@ func (d *Doc) rootValue(t *ReadTxn, kind rootKind, name string) Value {
 	d.txMu.Lock()
 	defer d.txMu.Unlock()
 
-	return d.live().exportRoot(kind, name)
+	return d.live().exportRoot(d, kind, name)
+}
+
+// nodeValue reads a nested node under a transaction, resolved as
+// rootValue resolves one.
+func (d *Doc) nodeValue(t *ReadTxn, r ref) Value {
+	if t != nil {
+		if t.doc != d {
+			panic("goyjs: ReadTxn belongs to another Doc")
+		}
+
+		v, ok := t.tryNode(r)
+		if !ok {
+			panic("goyjs: read through a committed ReadTxn")
+		}
+
+		return v
+	}
+
+	if open := d.reading.Load(); open != nil {
+		if open.doc != d {
+			panic("goyjs: ReadTxn belongs to another Doc")
+		}
+
+		if v, ok := open.tryNode(r); ok {
+			return v
+		}
+	}
+
+	d.txMu.Lock()
+	defer d.txMu.Unlock()
+
+	return d.live().exportNode(d, r)
 }
 
 // Map returns a handle to the root YMap with the given name. The

@@ -181,6 +181,74 @@ const handlers = {
     return { value: d.getText(msg.root).toString() }
   },
 
+  // --- Rich types ---------------------------------------------------------
+  //
+  // A Y.XmlText is described as {attrs, delta}: attrs are set with
+  // setAttribute, and delta is applied op by op - a string insert, an
+  // {xmltext: spec} embed built recursively, or an {embed: json}
+  // insertEmbed - each with its explicit attributes. The snapshot is the
+  // inverse: getAttributes, length and toDelta, with embedded Y.XmlText
+  // nodes wrapped as {xmltext: snapshot} and other embeds as {embed:
+  // value}, so the Go side can compare its delta against yjs's.
+
+  // Creates a Y.XmlText under root.key and fills it from msg.spec, in
+  // one transaction.
+  xmlTextSet(msg) {
+    const d = getDoc(msg.docId)
+    const root = d.getMap(msg.root)
+    const text = new Y.XmlText()
+    d.transact(() => {
+      root.set(msg.key, text)
+      buildXmlText(text, msg.spec)
+    })
+    return {}
+  },
+
+  xmlTextSnapshot(msg) {
+    return { value: snapshotXmlText(xmlTextAt(msg)) }
+  },
+
+  xmlTextString(msg) {
+    return { value: xmlTextAt(msg).toString() }
+  },
+
+  // Inserts plain text into the Y.XmlText under root.key, or into the
+  // embedded Y.XmlText at delta op msg.block of it when block is given.
+  xmlTextInsert(msg) {
+    let text = xmlTextAt(msg)
+    if (typeof msg.block === 'number') {
+      text = text.toDelta()[msg.block].insert
+      if (!(text instanceof Y.XmlText)) throw new Error(`op ${msg.block} is not an embedded Y.XmlText`)
+    }
+    text.insert(msg.index | 0, String(msg.value))
+    return {}
+  },
+
+  xmlTextDelete(msg) {
+    xmlTextAt(msg).delete(msg.index | 0, msg.length | 0)
+    return {}
+  },
+
+  // The root Y.Text in the same snapshot shape as a Y.XmlText.
+  textSnapshot(msg) {
+    const d = getDoc(msg.docId)
+    return { value: snapshotXmlText(d.getText(msg.root)) }
+  },
+
+  // Fills the root Y.XmlFragment from a list of child specs, each
+  // {elem: {tag, attrs, children}} or {text: xmltext spec}.
+  xmlFragmentSet(msg) {
+    const d = getDoc(msg.docId)
+    const frag = d.getXmlFragment(msg.root)
+    d.transact(() => buildXmlChildren(frag, msg.children))
+    return {}
+  },
+
+  xmlFragmentSnapshot(msg) {
+    const d = getDoc(msg.docId)
+    return { value: snapshotXmlChildren(d.getXmlFragment(msg.root)) }
+  },
+
   // --- Awareness protocol -------------------------------------------------
 
   awarenessNew(msg) {
@@ -292,6 +360,78 @@ function materialize(v) {
     return m
   }
   return v
+}
+
+function xmlTextAt(msg) {
+  const d = getDoc(msg.docId)
+  const text = d.getMap(msg.root).get(msg.key)
+  if (!(text instanceof Y.XmlText)) throw new Error(`${msg.root}.${msg.key} is not a Y.XmlText`)
+  return text
+}
+
+function buildXmlText(text, spec) {
+  for (const [k, v] of Object.entries(spec.attrs || {})) text.setAttribute(k, v)
+  let index = 0
+  for (const op of spec.delta || []) {
+    const attrs = op.attributes || {}
+    if (typeof op.insert === 'string') {
+      text.insert(index, op.insert, attrs)
+      index += op.insert.length
+    } else if (op.insert.xmltext) {
+      const child = new Y.XmlText()
+      text.insertEmbed(index, child, attrs)
+      buildXmlText(child, op.insert.xmltext)
+      index += 1
+    } else {
+      text.insertEmbed(index, op.insert.embed, attrs)
+      index += 1
+    }
+  }
+}
+
+function snapshotXmlText(text) {
+  const delta = text.toDelta().map(op => {
+    const out = {}
+    if (typeof op.insert === 'string') out.insert = op.insert
+    else if (op.insert instanceof Y.XmlText) out.insert = { xmltext: snapshotXmlText(op.insert) }
+    else out.insert = { embed: op.insert }
+    if (op.attributes && Object.keys(op.attributes).length > 0) out.attributes = op.attributes
+    return out
+  })
+  return { attrs: text.getAttributes(), length: text.length, delta }
+}
+
+function buildXmlChildren(parent, specs) {
+  for (const spec of specs || []) {
+    if (spec.text) {
+      const t = new Y.XmlText()
+      parent.push([t])
+      buildXmlText(t, spec.text)
+    } else {
+      const e = new Y.XmlElement(spec.elem.tag)
+      parent.push([e])
+      for (const [k, v] of Object.entries(spec.elem.attrs || {})) e.setAttribute(k, v)
+      buildXmlChildren(e, spec.elem.children)
+    }
+  }
+}
+
+// Elements carry their toString() so the Go side can pin RichString
+// for KindXMLElem against yjs; a text's rendering is asked for
+// separately, because yjs and yrs agree on it only when the text holds
+// no embedded nodes.
+function snapshotXmlChildren(parent) {
+  return parent.toArray().map(child => {
+    if (child instanceof Y.XmlText) return { text: snapshotXmlText(child) }
+    return {
+      elem: {
+        tag: child.nodeName,
+        attrs: child.getAttributes(),
+        string: child.toString(),
+        children: snapshotXmlChildren(child),
+      },
+    }
+  })
 }
 
 const rl = readline.createInterface({ input: process.stdin })

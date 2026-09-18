@@ -465,3 +465,80 @@ func jsonEqual(a, b any) bool {
 
 	return string(ab2) == string(bb2)
 }
+
+// --- Rich types ---
+
+// xmlTextSpec describes a Y.XmlText for the helper's xmlTextSet: node
+// attributes and a delta of ops, each {"insert": string | {"xmltext":
+// spec} | {"embed": json}, "attributes": {...}}. It is also the shape
+// xmlTextSnapshot returns, plus "length".
+type xmlTextSpec = map[string]any
+
+func (h *nodeHelper) xmlTextSet(t *testing.T, docID int, root, key string, spec xmlTextSpec) {
+	t.Helper()
+	h.call(t, "xmlTextSet", map[string]any{
+		"docId": docID, "root": root, "key": key, "spec": spec,
+	})
+}
+
+func (h *nodeHelper) xmlTextSnapshot(t *testing.T, docID int, root, key string) map[string]any {
+	t.Helper()
+	r := h.call(t, "xmlTextSnapshot", map[string]any{"docId": docID, "root": root, "key": key})
+	v, _ := r["value"].(map[string]any)
+
+	return v
+}
+
+func (h *nodeHelper) xmlTextString(t *testing.T, docID int, root, key string) string {
+	t.Helper()
+	r := h.call(t, "xmlTextString", map[string]any{"docId": docID, "root": root, "key": key})
+	v, _ := r["value"].(string)
+
+	return v
+}
+
+// xmlTextInsert inserts plain text at a UTF-16 index into the
+// Y.XmlText under root.key, or, when block is non-negative, into the
+// embedded Y.XmlText at that delta op of it.
+func (h *nodeHelper) xmlTextInsert(t *testing.T, docID int, root, key string, block, index int, value string) {
+	t.Helper()
+
+	args := map[string]any{
+		"docId": docID, "root": root, "key": key, "index": index, "value": value,
+	}
+	if block >= 0 {
+		args["block"] = block
+	}
+
+	h.call(t, "xmlTextInsert", args)
+}
+
+func (h *nodeHelper) xmlTextDelete(t *testing.T, docID int, root, key string, index, length int) {
+	t.Helper()
+	h.call(t, "xmlTextDelete", map[string]any{
+		"docId": docID, "root": root, "key": key, "index": index, "length": length,
+	})
+}
+
+func (h *nodeHelper) textSnapshot(t *testing.T, docID int, root string) map[string]any {
+	t.Helper()
+	r := h.call(t, "textSnapshot", map[string]any{"docId": docID, "root": root})
+	v, _ := r["value"].(map[string]any)
+
+	return v
+}
+
+// xmlFragmentSet fills the root Y.XmlFragment from child specs, each
+// {"elem": {"tag", "attrs", "children"}} or {"text": xmlTextSpec}.
+func (h *nodeHelper) xmlFragmentSet(t *testing.T, docID int, root string, children []any) {
+	t.Helper()
+	h.call(t, "xmlFragmentSet", map[string]any{"docId": docID, "root": root, "children": children})
+}
+
+func (h *nodeHelper) xmlFragmentSnapshot(t *testing.T, docID int, root string) []any {
+	t.Helper()
+	r := h.call(t, "xmlFragmentSnapshot", map[string]any{"docId": docID, "root": root})
+	v, _ := r["value"].([]any)
+
+	return v
+}
