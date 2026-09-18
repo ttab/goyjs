@@ -173,6 +173,15 @@ and the state vector is unchanged. A root `Y.XmlText` or
 addressable by root name; it is reached, like any nested type, through
 a value that holds it or through `export_ref`.
 
+yrs hands a root out under any kind it is asked for; the module checks
+the branch's own kind against `root_kind` and answers
+`INVALID_ARGUMENT` naming both when they differ, as yjs throws for a
+root already defined with another constructor. A root learned only
+from peers' updates carries no kind of its own until something is
+written through it - yrs records the kind on the first write, yjs on
+the first `get` - and until then reads under whichever kind is asked,
+as it does in yjs.
+
 The path descends from the root through nested YMaps by key and YArrays
 by index, and the value it arrives at is encoded whole - for a
 container, the entire subtree under it. This is deliberately a subtree
@@ -302,6 +311,20 @@ Things a reader has to know that the table does not say:
 - **Counts are exact.** The module collects a container's children
   before writing the count, so the count is the number of values that
   follow, whatever the container's `len` reports.
+- **Depth.** The encoding carries 256 levels of nesting, counted the
+  same way in both directions: the top value is level 0, and every
+  value inside another - a container's element, an attribute's value,
+  an embed, a child, an element of a JSON array or map - is one level
+  deeper. The module refuses to encode a deeper subtree
+  (`INVALID_ARGUMENT`) rather than recurse into it, because a peer can
+  nest shared types without limit and the encoder recurses once per
+  level, so a deep enough document would overflow the wasm stack and
+  trap the instance on every read - and the update that built it is
+  persisted, so every later load would trap too. It refuses to decode a
+  deeper input for the same reason. The Go decoder holds the same
+  limit, so a buffer deeper than the module can have produced is
+  reported as the bug it is. A shallower subtree of the same document
+  - `export_ref` of a node below the excess - still reads.
 - **The tag values follow `goyjs.Kind`** for convenience; the binding
   nevertheless switches on tags by name, and the numbering is not a
   promise.
@@ -339,9 +362,9 @@ format with these rules:
   writing one is a caller bug.
 - `DOC` and `WEAK` cannot be written and are refused with
   `INVALID_ARGUMENT`.
-- Nesting deeper than 256 levels is refused, so a corrupt buffer is an
-  error and not a stack overflow, which would trap the instance. No
-  legitimate `Input` approaches the limit.
+- Nesting deeper than the encoding's 256 levels is refused, as it is on
+  export; see "Depth" above. No legitimate `Input` approaches the
+  limit.
 - A container's count is checked against the bytes remaining before it
   drives an allocation, so a corrupt count cannot reserve gigabytes
   before the first element read fails.

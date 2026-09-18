@@ -93,10 +93,14 @@ pub const OP_RETAIN: u8 = 2;
 /// Delta op, input only: delete varuint n units.
 pub const OP_DELETE: u8 = 3;
 
-/// Deepest nesting `decode_value` accepts. A Go `Input` never comes
-/// close; the limit exists so a corrupt buffer becomes an error rather
-/// than a stack overflow, which would trap the whole instance.
-const MAX_INPUT_DEPTH: usize = 256;
+/// Deepest nesting the encoding carries, in both directions. The
+/// decoder refuses a deeper input so a corrupt buffer becomes an error
+/// rather than a stack overflow, which would trap the whole instance;
+/// the encoder refuses a deeper subtree for the same reason, since a
+/// peer can nest shared types as deep as it likes and the export
+/// recurses once per level. No legitimate document approaches the
+/// limit; the Go decoder holds the same one.
+pub const MAX_DEPTH: usize = 256;
 
 /// Builds an encoded tree.
 pub struct Encoder {
@@ -152,17 +156,30 @@ impl Encoder {
     /// a container's children, a text's attributes and delta, an XML
     /// node's attributes and children. Rich types are also rendered to
     /// strings here, on the side that still has the document, so the
-    /// Go binding never needs a second call to read one.
-    pub fn out<T: ReadTxn>(&mut self, out: &Out, txn: &T) {
+    /// Go binding never needs a second call to read one. A subtree
+    /// nesting deeper than `MAX_DEPTH` is `INVALID_ARGUMENT`; the
+    /// buffer is then incomplete and must not be handed out.
+    pub fn out<T: ReadTxn>(&mut self, out: &Out, txn: &T) -> Result<(), Failure> {
+        self.out_at(out, txn, 0)
+    }
+
+    /// `out` at a nesting depth, counted as `decode_value` counts it:
+    /// the top value is 0, every value inside another - a container's
+    /// element, an attribute's value, an embed, a child - one more.
+    fn out_at<T: ReadTxn>(&mut self, out: &Out, txn: &T, depth: usize) -> Result<(), Failure> {
+        if depth > MAX_DEPTH {
+            return Err(too_deep());
+        }
+
         match out {
-            Out::Any(a) => self.any(a),
+            Out::Any(a) => self.any(a, depth)?,
             Out::YText(t) => {
                 self.tag(TEXT);
-                self.rich_text(t.as_ref(), &t.get_string(txn), txn);
+                self.rich_text(t.as_ref(), &t.get_string(txn), txn, depth)?;
             }
             Out::YXmlText(x) => {
                 self.tag(XML_TEXT);
-                self.rich_text(x.as_ref(), &x.get_string(txn), txn);
+                self.rich_text(x.as_ref(), &x.get_string(txn), txn, depth)?;
             }
             Out::YArray(a) => {
                 // Collected first so the count written is the count of
@@ -172,7 +189,7 @@ impl Encoder {
                 self.branch_ref(a.as_ref());
                 self.varuint(items.len() as u64);
                 for item in &items {
-                    self.out(item, txn);
+                    self.out_at(item, txn, depth + 1)?;
                 }
             }
             Out::YMap(m) => {
@@ -182,7 +199,7 @@ impl Encoder {
                 self.varuint(entries.len() as u64);
                 for (k, v) in &entries {
                     self.str(k);
-                    self.out(v, txn);
+                    self.out_at(v, txn, depth + 1)?;
                 }
             }
             Out::YXmlElement(x) => {
@@ -191,26 +208,34 @@ impl Encoder {
                 self.branch_ref(x.as_ref());
                 self.str(&x.get_string(txn));
                 self.str(x.tag());
-                self.node_attrs(x.as_ref(), txn);
-                self.children(&children, txn);
+                self.node_attrs(x.as_ref(), txn, depth)?;
+                self.children(&children, txn, depth)?;
             }
             Out::YXmlFragment(f) => {
                 let children: Vec<Out> = f.children(txn).map(xml_out).collect();
                 self.tag(XML_FRAG);
                 self.branch_ref(f.as_ref());
-                self.children(&children, txn);
+                self.children(&children, txn, depth)?;
             }
             Out::YDoc(_) => self.tag(DOC),
             #[cfg(feature = "weak")]
             Out::YWeakLink(_) => self.tag(WEAK),
             Out::UndefinedRef(_) => self.tag(UNDEFINED),
         }
+
+        Ok(())
     }
 
     /// The payload shared by TEXT and XML_TEXT after the tag: ref,
     /// rendered string, UTF-16 length, node attributes, delta. The
     /// rendering differs between the two kinds, so the caller passes it.
-    fn rich_text<T: ReadTxn>(&mut self, branch: &Branch, rendered: &str, txn: &T) {
+    fn rich_text<T: ReadTxn>(
+        &mut self,
+        branch: &Branch,
+        rendered: &str,
+        txn: &T,
+        depth: usize,
+    ) -> Result<(), Failure> {
         // A YText's attributes and delta are read through the XML
         // wrapper, which exposes the branch map either kind keeps them
         // in; the text operations are the same for both.
@@ -220,24 +245,36 @@ impl Encoder {
         self.branch_ref(branch);
         self.str(rendered);
         self.varuint(u64::from(text.len(txn)));
-        self.node_attrs(branch, txn);
-        self.delta(&diffs, txn);
+        self.node_attrs(branch, txn, depth)?;
+        self.delta(&diffs, txn, depth)
     }
 
-    fn node_attrs<T: ReadTxn>(&mut self, branch: &Branch, txn: &T) {
+    fn node_attrs<T: ReadTxn>(
+        &mut self,
+        branch: &Branch,
+        txn: &T,
+        depth: usize,
+    ) -> Result<(), Failure> {
         let node = XmlTextRef::from(yrs::branch::BranchPtr::from(branch));
         let attrs: Vec<(&str, Out)> = node.attributes(txn).collect();
 
         self.varuint(attrs.len() as u64);
         for (k, v) in &attrs {
             self.str(k);
-            self.out(v, txn);
+            self.out_at(v, txn, depth + 1)?;
         }
+
+        Ok(())
     }
 
     /// A read delta: only text runs and embeds, packed as yrs's diff
     /// assembler packs them, which is how yjs's `toDelta` packs them.
-    fn delta<T: ReadTxn>(&mut self, diffs: &[Diff<YChange>], txn: &T) {
+    fn delta<T: ReadTxn>(
+        &mut self,
+        diffs: &[Diff<YChange>],
+        txn: &T,
+        depth: usize,
+    ) -> Result<(), Failure> {
         self.varuint(diffs.len() as u64);
         for d in diffs {
             match &d.insert {
@@ -247,34 +284,49 @@ impl Encoder {
                 }
                 other => {
                     self.tag(OP_EMBED);
-                    self.out(other, txn);
+                    self.out_at(other, txn, depth + 1)?;
                 }
             }
-            self.format_attrs(d.attributes.as_deref());
+            self.format_attrs(d.attributes.as_deref(), depth)?;
         }
+
+        Ok(())
     }
 
-    fn format_attrs(&mut self, attrs: Option<&Attrs>) {
+    fn format_attrs(&mut self, attrs: Option<&Attrs>, depth: usize) -> Result<(), Failure> {
         match attrs {
             None => self.varuint(0),
             Some(attrs) => {
                 self.varuint(attrs.len() as u64);
                 for (k, v) in attrs {
                     self.str(k);
-                    self.any(v);
+                    self.any(v, depth + 1)?;
                 }
             }
         }
+
+        Ok(())
     }
 
-    fn children<T: ReadTxn>(&mut self, children: &[Out], txn: &T) {
+    fn children<T: ReadTxn>(
+        &mut self,
+        children: &[Out],
+        txn: &T,
+        depth: usize,
+    ) -> Result<(), Failure> {
         self.varuint(children.len() as u64);
         for child in children {
-            self.out(child, txn);
+            self.out_at(child, txn, depth + 1)?;
         }
+
+        Ok(())
     }
 
-    pub fn any(&mut self, a: &Any) {
+    fn any(&mut self, a: &Any, depth: usize) -> Result<(), Failure> {
+        if depth > MAX_DEPTH {
+            return Err(too_deep());
+        }
+
         match a {
             Any::Null => self.tag(NULL),
             Any::Undefined => self.tag(UNDEFINED),
@@ -302,7 +354,7 @@ impl Encoder {
                 self.tag(JSON_ARRAY);
                 self.varuint(items.len() as u64);
                 for item in items.iter() {
-                    self.any(item);
+                    self.any(item, depth + 1)?;
                 }
             }
             Any::Map(entries) => {
@@ -310,10 +362,12 @@ impl Encoder {
                 self.varuint(entries.len() as u64);
                 for (k, v) in entries.iter() {
                     self.str(k);
-                    self.any(v);
+                    self.any(v, depth + 1)?;
                 }
             }
         }
+
+        Ok(())
     }
 }
 
@@ -471,7 +525,7 @@ fn truncated(what: &str) -> Failure {
 /// Decodes one input value from a batch: an op's payload, an embed in
 /// a delta, an attribute value.
 pub fn decode_value(dec: &mut Decoder, depth: usize) -> Result<Input, Failure> {
-    if depth > MAX_INPUT_DEPTH {
+    if depth > MAX_DEPTH {
         return Err(too_deep());
     }
 
@@ -666,7 +720,7 @@ pub fn decode_delta(dec: &mut Decoder, depth: usize) -> Result<Vec<DeltaOp>, Fai
 }
 
 fn decode_any(dec: &mut Decoder, depth: usize) -> Result<Any, Failure> {
-    if depth > MAX_INPUT_DEPTH {
+    if depth > MAX_DEPTH {
         return Err(too_deep());
     }
 
@@ -722,7 +776,7 @@ fn decode_any_tagged(dec: &mut Decoder, tag: u8, depth: usize) -> Result<Any, Fa
 fn too_deep() -> Failure {
     fail(
         INVALID_ARGUMENT,
-        format!("encoded tree nests deeper than {MAX_INPUT_DEPTH} levels"),
+        format!("the tree nests deeper than the {MAX_DEPTH} levels the encoding carries"),
     )
 }
 

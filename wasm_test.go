@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -675,6 +676,153 @@ func TestTreeDecoderRejectsCorruption(t *testing.T) {
 		if _, err := decodeTree(buf, nil); err == nil {
 			t.Errorf("%s: decoded without error", name)
 		}
+	}
+}
+
+// TestTreeDecoderHoldsTheDepthLimit: a tree nested to the limit the
+// module encodes decodes, and one level deeper is an error rather than
+// a walk down a buffer the module cannot have produced.
+func TestTreeDecoderHoldsTheDepthLimit(t *testing.T) {
+	// One JSON array of one element per level, then a null. The null
+	// sits at level containers+1, whose depth is containers.
+	nested := func(containers int) []byte {
+		buf := make([]byte, 0, 2*containers+1)
+		for i := 0; i < containers; i++ {
+			buf = append(buf, tagJSONArray, 1)
+		}
+
+		return append(buf, tagNull)
+	}
+
+	if _, err := decodeTree(nested(maxTreeDepth), nil); err != nil {
+		t.Errorf("a tree nested to the limit: %v", err)
+	}
+
+	if _, err := decodeTree(nested(maxTreeDepth+1), nil); err == nil {
+		t.Error("a tree nested one past the limit decoded without error")
+	}
+}
+
+// TestExportRefusesADeeperTreeAndKeepsTheDoc: a subtree nested deeper
+// than the encoding carries is refused by the module as an error the
+// read panics with, not a trap; the Doc stays alive, and the deep
+// node's own shallow subtree still reads. A peer can build such a
+// document out of nested shared types, so the refusal is what stands
+// between one update and an unreadable document.
+func TestExportRefusesADeeperTreeAndKeepsTheDoc(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	nested := func(levels int) Input {
+		v := XMLFragmentValue()
+		for i := 0; i < levels; i++ {
+			v = XMLFragmentValue(v)
+		}
+
+		return v
+	}
+
+	// A fragment nested to the limit is the deepest input a scope
+	// takes; a second scope under the deepest node doubles it.
+	err := d.Write(func(w *WriteTxn) error {
+		d.XMLFragment("deep").PushChild(w, nested(maxTreeDepth-2))
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("the first scope: %v", err)
+	}
+
+	root, _ := d.XMLFragment("deep").Value(nil)
+
+	deepest := root
+	for len(deepest.Children()) > 0 {
+		deepest = deepest.Children()[0]
+	}
+
+	err = d.Write(func(w *WriteTxn) error {
+		deepest.Node().PushChild(w, nested(8))
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("the second scope: %v", err)
+	}
+
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Error("reading the root did not panic")
+
+				return
+			}
+
+			if msg := fmt.Sprint(r); !strings.Contains(msg, "deeper") {
+				t.Errorf("the panic is %q, want the depth refusal", msg)
+			}
+		}()
+
+		d.XMLFragment("deep").Value(nil)
+	}()
+
+	// The Doc is alive: the module answered with an error, not a trap.
+	if len(d.StateVectorV1()) == 0 {
+		t.Error("the Doc is unusable after the refused export")
+	}
+
+	if v, ok := deepest.Node().Value(nil); !ok || len(v.Children()) != 1 {
+		t.Errorf("the deepest node reads ok=%v children=%d, want its one child", ok, len(v.Children()))
+	}
+}
+
+// TestRootReadsOnlyUnderItsOwnKind: a root this Doc holds as a YMap
+// read as a YText panics with the module's refusal naming both kinds,
+// as yjs throws for a root defined with another constructor; a root
+// learned only from a peer's update has no kind of its own and reads
+// under the kind asked, as in yjs.
+func TestRootReadsOnlyUnderItsOwnKind(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	if err := d.MapSetString("document", "title", "hello"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Error("reading a map root as a text did not panic")
+
+				return
+			}
+
+			if msg := fmt.Sprint(r); !strings.Contains(msg, "YMap") || !strings.Contains(msg, "YText") {
+				t.Errorf("the panic is %q, want both kinds named", msg)
+			}
+		}()
+
+		d.Text("document").Value(nil)
+	}()
+
+	if v, ok := d.Map("document").Get(nil, "title"); !ok || v.String() != "hello" {
+		t.Errorf("the map root after the refused read: ok=%v %q", ok, v.String())
+	}
+
+	peer := New()
+	defer peer.Close()
+
+	if err := peer.ApplyUpdateV1(d.EncodeStateV1()); err != nil {
+		t.Fatalf("ApplyUpdateV1: %v", err)
+	}
+
+	if v, ok := peer.Map("document").Get(nil, "title"); !ok || v.String() != "hello" {
+		t.Errorf("the learned root as a map: ok=%v %q", ok, v.String())
+	}
+
+	if v, ok := peer.Text("document").Value(nil); !ok || v.Kind() != KindText {
+		t.Errorf("the learned root as a text: ok=%v kind=%s", ok, v.Kind())
 	}
 }
 

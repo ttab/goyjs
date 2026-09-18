@@ -61,6 +61,14 @@ const (
 	opDelete byte = 3
 )
 
+// maxTreeDepth is the deepest nesting the encoding carries, in both
+// directions, as docs/abi.md §"Tree encoding" states it and the module
+// enforces it on what it encodes and what it decodes. The decoder
+// holds the same limit so the two sides stay one contract: a buffer
+// deeper than the module can have produced is a bug on one side or the
+// other, and is reported rather than followed down.
+const maxTreeDepth = 256
+
 // decodeTree reads one encoded value exported from doc. The buffer
 // comes from the module the binding shipped with, so a malformed tree
 // is a bug on one side or the other, never data; the error exists to
@@ -84,6 +92,11 @@ func decodeTree(buf []byte, doc *Doc) (Value, error) {
 type treeDecoder struct {
 	d   *lib0.Decoder
 	doc *Doc
+
+	// depth is the nesting of the value being read: 0 for the top
+	// value, one more for every value inside another - a container's
+	// element, an attribute's value, an embed, a child.
+	depth int
 }
 
 func (t *treeDecoder) byte() (byte, error) {
@@ -117,6 +130,13 @@ func (t *treeDecoder) count() (int, error) {
 
 //nolint:gocyclo // tag dispatch is naturally branchy.
 func (t *treeDecoder) value() (Value, error) {
+	if t.depth > maxTreeDepth {
+		return Value{}, fmt.Errorf("tree nests deeper than the %d levels the encoding carries", maxTreeDepth)
+	}
+
+	t.depth++
+	defer func() { t.depth-- }()
+
 	tag, err := t.byte()
 	if err != nil {
 		return Value{}, err

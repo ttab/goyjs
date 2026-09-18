@@ -265,9 +265,21 @@ commits its own yrs transaction.
 `Doc.XMLFragment(name)` are handles and touch nothing, so they can be
 called with a `ReadTxn` open or without one. Reading a root the
 document has never seen yields an empty value of its kind and creates
-nothing. A root `Y.XmlText` or `Y.XmlElement`, which yjs allows and
-yrs cannot name, is not addressable by name; it is reached through
-the value that holds it.
+nothing. Reading a root under a kind other than the one this `Doc`
+holds it as - `Doc.Text("document")` for a root it created or wrote
+as a map - panics with the module's refusal naming both kinds, as yjs
+throws for a root defined with another constructor; a root learned
+only from peers' updates has no kind of its own until something is
+written through it, and until then reads under whichever kind is
+asked, as in yjs. A root `Y.XmlText` or `Y.XmlElement`, which yjs
+allows and yrs cannot name, is not addressable by name; it is reached
+through the value that holds it.
+
+The tree encoding carries 256 levels of nesting. A read whose subtree
+nests deeper - a peer can build one out of nested shared types - panics
+with the module's refusal rather than trapping the instance; the `Doc`
+stays usable, and a `Node` below the excess still reads its own
+shallower subtree. See [`docs/abi.md`](docs/abi.md), "Tree encoding".
 
 ### Rich values and nodes
 

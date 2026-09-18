@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use yrs::types::text::YChange;
+use yrs::updates::decoder::Decode;
 use yrs::{Any, Array, GetString, Map, Out, ReadTxn, Text, Transact, Xml, XmlFragment};
 
 use crate::error::{Failure, INVALID_ARGUMENT, OUT_OF_RANGE, STALE_REF};
@@ -238,7 +239,7 @@ fn rich_value_under_a_map_key() {
     // The export carries the structure back: a root map, a nested
     // XML_TEXT with a ref, its attributes and its delta.
     let mut enc = Encoder::new();
-    enc.out(&Out::YMap(map.clone()), &txn);
+    enc.out(&Out::YMap(map.clone()), &txn).unwrap();
     let bytes = enc.into_vec();
     assert_eq!(&bytes[..3], &[tree::MAP, tree::REF_ROOT, 1]);
 
@@ -322,7 +323,7 @@ fn xml_element_and_fragment_export() {
     );
 
     let mut enc = Encoder::new();
-    enc.out(&Out::YXmlFragment(frag.clone()), &txn);
+    enc.out(&Out::YXmlFragment(frag.clone()), &txn).unwrap();
     let Tree::Children(tag, nested, children) = read_export(&enc.into_vec()) else {
         panic!("export is not a fragment");
     };
@@ -467,7 +468,7 @@ fn refs_address_nested_types_until_they_are_deleted() {
 
         // The export carries the same ID.
         let mut enc = Encoder::new();
-        enc.out(&Out::YText(t.clone()), &txn);
+        enc.out(&Out::YText(t.clone()), &txn).unwrap();
         let Tree::Rich { nested, .. } = read_export(&enc.into_vec()) else {
             panic!("not rich");
         };
@@ -1080,4 +1081,106 @@ fn a_target_removed_earlier_in_the_batch_is_stale() {
         Some(Out::Any(Any::String(Arc::from("plain"))))
     );
     assert_eq!(refs::lookup(&txn, body.0, body.1).unwrap_err().code, STALE_REF);
+}
+
+#[test]
+fn exports_deeper_than_the_encoding_carries_are_refused() {
+    let doc = new_doc(1);
+
+    // A fragment nested MAX_DEPTH levels deep is the deepest input a
+    // batch takes; a second batch under the deepest node doubles it.
+    fn nested(enc: &mut Encoder, levels: usize) {
+        for _ in 0..levels {
+            enc.tag(tree::XML_FRAG);
+            enc.tag(tree::REF_ROOT);
+            enc.varuint(1);
+        }
+        enc.tag(tree::XML_FRAG);
+        enc.tag(tree::REF_ROOT);
+        enc.varuint(0);
+    }
+
+    let mut b = Batch::new();
+    nested(
+        b.root(write::XML_PUSH, write::ROOT_XML_FRAGMENT, "deep"),
+        tree::MAX_DEPTH - 2,
+    );
+    b.apply(&doc).unwrap();
+
+    let frag = doc.get_or_insert_xml_fragment("deep");
+    let (client, clock) = {
+        let txn = doc.transact();
+        let mut node = refs::xml_out(frag.get(&txn, 0).expect("child"));
+        loop {
+            let Out::YXmlFragment(f) = &node else {
+                panic!("not a fragment");
+            };
+            match f.get(&txn, 0) {
+                Some(child) => node = refs::xml_out(child),
+                None => break,
+            }
+        }
+
+        // The whole tree still encodes: MAX_DEPTH levels is the limit,
+        // not past it.
+        let mut enc = Encoder::new();
+        enc.out(&Out::YXmlFragment(frag.clone()), &txn).unwrap();
+
+        nested_id(&node)
+    };
+
+    let mut b = Batch::new();
+    nested(b.by_ref(write::XML_PUSH, client, clock), 8);
+    b.apply(&doc).unwrap();
+
+    let txn = doc.transact();
+    let mut enc = Encoder::new();
+    let err = enc.out(&Out::YXmlFragment(frag.clone()), &txn).unwrap_err();
+    assert_eq!(err.code, INVALID_ARGUMENT);
+    assert!(err.message.contains("deeper"), "{}", err.message);
+
+    // The deepest node's own subtree is shallow and still reads.
+    let mut enc = Encoder::new();
+    let deepest = refs::lookup(&txn, client, clock).unwrap();
+    enc.out(&refs::branch_out(deepest), &txn).unwrap();
+}
+
+#[test]
+fn a_root_reads_only_under_its_own_kind() {
+    let doc = new_doc(1);
+    let map = doc.get_or_insert_map("document");
+    let branch = refs::branch_of(&map);
+
+    assert!(crate::root_out("document", branch, write::ROOT_MAP).is_ok());
+
+    let err = crate::root_out("document", branch, write::ROOT_TEXT).unwrap_err();
+    assert_eq!(err.code, INVALID_ARGUMENT);
+    assert!(
+        err.message.contains("YMap") && err.message.contains("YText"),
+        "{}",
+        err.message
+    );
+
+    // A root learned from a peer's update has no kind of its own until
+    // something is written through it, and reads under whichever kind
+    // is asked - as yjs reads a root it has only seen as an abstract
+    // type.
+    let mut b = Batch::new();
+    let enc = b.root(write::MAP_SET, write::ROOT_MAP, "document");
+    enc.str("k");
+    string(enc, "v");
+    b.apply(&doc).unwrap();
+
+    let peer = new_doc(2);
+    {
+        let mut txn = peer.transact_mut();
+        txn.apply_update(yrs::Update::decode_v1(&state(&doc)).unwrap())
+            .unwrap();
+    }
+
+    let txn = peer.transact();
+    let learned = yrs::BranchID::get_root(&txn, "document").expect("the root arrived");
+    assert_eq!(*learned.type_ref(), yrs::types::TypeRef::Undefined);
+    assert!(crate::root_out("document", learned, write::ROOT_MAP).is_ok());
+    assert!(crate::root_out("document", learned, write::ROOT_TEXT).is_ok());
 }

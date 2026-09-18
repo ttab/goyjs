@@ -39,13 +39,18 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+use yrs::branch::BranchPtr;
+use yrs::types::TypeRef;
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
-use yrs::{Array, Doc, Map, OffsetKind, Options, Out, ReadTxn, StateVector, Transact, Update};
+use yrs::{
+    Array, ArrayRef, BranchID, Doc, Map, MapRef, OffsetKind, Options, Out, ReadTxn, StateVector,
+    TextRef, Transact, Update, XmlFragmentRef,
+};
 
 use error::{fail, run_buffer, run_status, run_value, Failure, INVALID_ARGUMENT};
 use path::Segment;
-use write::{ROOT_ARRAY, ROOT_MAP, ROOT_TEXT, ROOT_XML_FRAGMENT};
+use write::{type_name, ROOT_ARRAY, ROOT_MAP, ROOT_TEXT, ROOT_XML_FRAGMENT};
 
 /// Version of the export set and the encodings. The Go binding checks
 /// it at load so a module rebuilt from older source fails loudly
@@ -200,12 +205,18 @@ fn diff(doc: u32, sv: &[u8], v2: bool) -> Result<Vec<u8>, Failure> {
 /// `root_kind` says what the root is: a YMap (`0`), a YArray (`1`), a
 /// YText (`2`) or a YXmlFragment (`3`) - the four kinds yrs can name.
 /// A root the document has never seen encodes as an empty value of
-/// that kind, which is what a reader sees from yjs too. The path
-/// (`path.rs`) descends through nested YMaps by key and YArrays by
-/// index. A segment that does not resolve - an absent key, an index
-/// out of range, a parent that is not a container - yields the
-/// `UNDEFINED` tag rather than an error, so the Go binding can answer
-/// "not present" without inspecting an error code. Errors are for
+/// that kind, which is what a reader sees from yjs too. A root the
+/// document holds under another kind is `INVALID_ARGUMENT` naming
+/// both, as yjs throws for a root defined with a different
+/// constructor; a root learned only from peers' updates carries no
+/// kind until something is written through it, and reads under
+/// whichever kind is asked, as in yjs. The path (`path.rs`) descends
+/// through nested YMaps by key and YArrays by index. A segment that
+/// does not resolve - an absent key, an index out of range, a parent
+/// that is not a container - yields the `UNDEFINED` tag rather than an
+/// error, so the Go binding can answer "not present" without
+/// inspecting an error code. A subtree nesting deeper than the
+/// encoding carries is `INVALID_ARGUMENT`. Other errors are for
 /// arguments the module cannot read at all.
 ///
 /// Reading creates nothing: an absent root stays absent.
@@ -224,20 +235,20 @@ pub extern "C" fn export(
         let doc = handles::get(doc)?;
         let txn = doc.transact();
 
-        let (mut current, empty) = match u8::try_from(root_kind) {
-            Ok(ROOT_MAP) => (txn.get_map(root).map(Out::YMap), tree::MAP),
-            Ok(ROOT_ARRAY) => (txn.get_array(root).map(Out::YArray), tree::ARRAY),
-            Ok(ROOT_TEXT) => (txn.get_text(root).map(Out::YText), tree::TEXT),
-            Ok(ROOT_XML_FRAGMENT) => (
-                txn.get_xml_fragment(root).map(Out::YXmlFragment),
-                tree::XML_FRAG,
-            ),
-            _ => return Err(fail(
+        let Ok(kind @ (ROOT_MAP | ROOT_ARRAY | ROOT_TEXT | ROOT_XML_FRAGMENT)) =
+            u8::try_from(root_kind)
+        else {
+            return Err(fail(
                 INVALID_ARGUMENT,
                 format!(
                     "root kind {root_kind} is not map (0), array (1), text (2) or xml fragment (3)"
                 ),
-            )),
+            ));
+        };
+
+        let mut current = match BranchID::get_root(&txn, root) {
+            Some(branch) => Some(root_out(root, branch, kind)?),
+            None => None,
         };
 
         for seg in &segments {
@@ -255,18 +266,63 @@ pub extern "C" fn export(
         Ok(match current {
             Some(out) => {
                 let mut enc = tree::Encoder::new();
-                enc.out(&out, &txn);
+                enc.out(&out, &txn)?;
                 enc.into_vec()
             }
-            None if segments.is_empty() => tree::empty_root(empty),
+            None if segments.is_empty() => tree::empty_root(root_tag(kind)),
             None => tree::undefined(),
         })
     })
 }
 
+/// A root branch as the kind the caller asked for. yrs hands a root out
+/// under any kind it is asked for and only the branch knows what it
+/// is, so the check is here: a branch of another kind is refused, and
+/// one with no kind yet - learned from the wire, never written through
+/// this document - is read as asked, which is how yjs treats a root it
+/// has only seen as an abstract type.
+fn root_out(name: &str, branch: BranchPtr, kind: u8) -> Result<Out, Failure> {
+    let want = match kind {
+        ROOT_MAP => TypeRef::Map,
+        ROOT_ARRAY => TypeRef::Array,
+        ROOT_TEXT => TypeRef::Text,
+        _ => TypeRef::XmlFragment,
+    };
+
+    let actual = branch.type_ref();
+    if *actual != TypeRef::Undefined && *actual != want {
+        return Err(fail(
+            INVALID_ARGUMENT,
+            format!(
+                "root {name:?} is {}, not {}",
+                type_name(actual),
+                type_name(&want)
+            ),
+        ));
+    }
+
+    Ok(match kind {
+        ROOT_MAP => Out::YMap(MapRef::from(branch)),
+        ROOT_ARRAY => Out::YArray(ArrayRef::from(branch)),
+        ROOT_TEXT => Out::YText(TextRef::from(branch)),
+        _ => Out::YXmlFragment(XmlFragmentRef::from(branch)),
+    })
+}
+
+/// The tag an empty root of the kind encodes as.
+fn root_tag(kind: u8) -> u8 {
+    match kind {
+        ROOT_MAP => tree::MAP,
+        ROOT_ARRAY => tree::ARRAY,
+        ROOT_TEXT => tree::TEXT,
+        _ => tree::XML_FRAG,
+    }
+}
+
 /// Encodes the subtree of the nested type held by the item
 /// `(client, clock)`, or `UNDEFINED` when the document holds no such
-/// item, it is not a shared type, or it has been deleted.
+/// item, it is not a shared type, or it has been deleted. A subtree
+/// nesting deeper than the encoding carries is `INVALID_ARGUMENT`.
 #[no_mangle]
 pub extern "C" fn export_ref(doc: u32, client: u64, clock: u32) -> u64 {
     run_buffer(|| {
@@ -276,7 +332,7 @@ pub extern "C" fn export_ref(doc: u32, client: u64, clock: u32) -> u64 {
         Ok(match refs::lookup(&txn, client, clock) {
             Ok(branch) => {
                 let mut enc = tree::Encoder::new();
-                enc.out(&refs::branch_out(branch), &txn);
+                enc.out(&refs::branch_out(branch), &txn)?;
                 enc.into_vec()
             }
             Err(_) => tree::undefined(),

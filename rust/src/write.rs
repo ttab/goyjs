@@ -378,7 +378,7 @@ fn accepts(family: Family, type_ref: &TypeRef) -> bool {
     }
 }
 
-fn type_name(type_ref: &TypeRef) -> &'static str {
+pub fn type_name(type_ref: &TypeRef) -> &'static str {
     match type_ref {
         TypeRef::Array => "YArray",
         TypeRef::Map => "YMap",
