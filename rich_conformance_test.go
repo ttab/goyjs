@@ -6,12 +6,12 @@ import (
 	"testing"
 )
 
-// The rich surface held to the reference yjs in both directions: the
-// shape the Elephant collaborative editing backend's frontend stores
-// authored from either side, formatting over adjacent and overlapping
-// runs, indices yjs computed and Go writes at, plain Y.Text values,
-// and rich values at array indices. Where the two disagree yjs is
-// right; nothing here is adjusted to match what Go does.
+// The rich surface held to the reference yjs in both directions: a
+// Slate document as slate-yjs stores it authored from either side,
+// formatting over adjacent and overlapping runs, indices yjs computed
+// and Go writes at, plain Y.Text values, and rich values at array
+// indices. Where the two disagree yjs is right; nothing here is
+// adjusted to match what Go does.
 
 // goText reads the text a textAt names in a Go document: the Y.Text
 // or Y.XmlText under root.key, or the root Y.Text named root when the
@@ -55,7 +55,7 @@ func expectTextsAgree(t *testing.T, h *nodeHelper, d *Doc, native, peer int, at 
 	}
 }
 
-// TestBodyShapeBothDirections: the frontend's field shape - a
+// TestBodyShapeBothDirections: the shape slate-yjs stores - a
 // Y.XmlText whose delta is embedded Y.XmlText blocks carrying their
 // properties as attributes, with a nested inline node - authored in Go
 // is the document yjs builds from the same shape, and the document

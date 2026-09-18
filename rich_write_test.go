@@ -16,12 +16,12 @@ import (
 // document, and compares the three: what yjs did itself, what yjs sees
 // of what Go did, and what Go reads back of its own document.
 
-// bodyInput is the frontend's field shape as an Input: a Y.XmlText
-// whose delta is embedded Y.XmlText blocks carrying their properties
-// as node attributes, with marks as format attributes and an inline
-// embedded node inside one block. The text carries Swedish letters, a
-// BMP symbol and a flag emoji so that every index below counts UTF-16
-// units and not bytes or runes.
+// bodyInput is a Slate document as slate-yjs stores it, as an Input:
+// a Y.XmlText whose delta is embedded Y.XmlText blocks carrying their
+// properties as node attributes, with marks as format attributes and
+// an inline embedded node inside one block. The text carries Swedish
+// letters, a BMP symbol and a flag emoji so that every index below
+// counts UTF-16 units and not bytes or runes.
 func bodyInput() Input {
 	return XMLTextValue(nil, Delta{
 		Embed(XMLTextValue(Attrs{

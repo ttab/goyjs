@@ -133,9 +133,8 @@ func syncToGo(t *testing.T, h *nodeHelper, nodeDoc int) *Doc {
 	return d
 }
 
-// bodySpec is the shape a Slate editor stores through slate-yjs, and
-// the shape the Elephant collaborative editing backend's frontend
-// reads with toDelta(): a Y.XmlText whose delta is a sequence of
+// bodySpec is the shape a Slate editor stores through slate-yjs and
+// reads back with toDelta(): a Y.XmlText whose delta is a sequence of
 // embedded Y.XmlText blocks, each carrying its properties as node
 // attributes and its text as runs with marks, with an inline embedded
 // node inside one block. The text is chosen so that every UTF-16
@@ -175,7 +174,7 @@ var bodySpec = xmlTextSpec{
 }
 
 // TestXMLTextDeltaMatchesYjs: the delta, attributes and length Go
-// reads for the frontend's body shape equal what yjs's toDelta(),
+// reads for the slate-yjs body shape equal what yjs's toDelta(),
 // getAttributes() and length report for the same Y.XmlText, block by
 // block and embed by embed.
 func TestXMLTextDeltaMatchesYjs(t *testing.T) {
