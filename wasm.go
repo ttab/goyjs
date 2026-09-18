@@ -23,7 +23,7 @@ import (
 var yrsWasm []byte
 
 // abiVersion is the abi_version() this binding is written against.
-const abiVersion = 1
+const abiVersion = 2
 
 // ABI status codes, as docs/abi.md §"Errors" lists them.
 const (
@@ -33,6 +33,8 @@ const (
 	codeDecode          = 3
 	codeApply           = 4
 	codeOutOfMemory     = 5
+	codeStaleRef        = 6
+	codeOutOfRange      = 7
 )
 
 // Root kind argument to export.
@@ -110,6 +112,10 @@ func codeName(code int) string {
 		return "APPLY"
 	case codeOutOfMemory:
 		return "OUT_OF_MEMORY"
+	case codeStaleRef:
+		return "STALE_REF"
+	case codeOutOfRange:
+		return "OUT_OF_RANGE"
 	default:
 		return fmt.Sprintf("code %d", code)
 	}

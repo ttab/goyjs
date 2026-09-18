@@ -238,13 +238,21 @@ everything not listed is unchanged.
 | --- | --- | --- |
 | `export(doc, root_kind, root_ptr, root_len, path_ptr, path_len)` | buffer | As now, with `root_kind` `2` for a YText root and `3` for a YXmlFragment root. |
 | `export_ref(doc, client: u64, clock: u32)` | buffer | The subtree of the nested type held by item `(client, clock)`, or `UNDEFINED` if no such item, it is not a type, or it is deleted. |
-| `write(doc, ops_ptr, ops_len, origin_ptr, origin_len)` | status | Applies a batch of write ops as one yrs transaction. See D6. |
-| `last_error_index()` | `i64` | The index of the op a failed `write` refused, or -1 when the failure is not attributable to one op. |
+| `write_batch(doc, ops_ptr, ops_len, origin_ptr, origin_len)` | status | Applies a batch of write ops as one yrs transaction. See D6. |
+| `last_error_index()` | `i64` | The index of the op a failed `write_batch` refused, or -1 when the failure is not attributable to one op. |
 
-`map_set`, `map_delete` and `array_push` are **removed**: each is one
-`write` op, and two write paths would mean two validators and two
-root-creation paths for the same effect. The Go methods that used them
-keep their names and their meaning (D10).
+The batch export is `write_batch`, not `write`: bare `write` is libc's
+`write(2)` in every sysroot the crate links against, and a `#[no_mangle]`
+definition of it takes over the C library's - the crate's native test
+binary segfaults on its first line of output. It is the same clash that
+gives the memory exports their `mem_` prefix.
+
+`map_set`, `map_delete` and `array_push` are each one `write_batch` op
+on a root target, and the module implements them as exactly that: one
+decoder, one validator, one root-creation path. They stay exported
+while the Go binding's write methods call them, and are removed in the
+Go write step, when those methods move onto `write_batch` (D10). Two
+write paths would otherwise mean two validators for the same effect.
 
 Root kinds `2` and `3` exist because yrs can create named roots of
 exactly four types - `get_or_insert_text`, `_map`, `_array` and
@@ -270,7 +278,7 @@ the response is a bug report.
 
 ### D6 — A write is a batch, validated whole, applied as one transaction
 
-**Decision:** `write` takes an ordered list of ops. The module first
+**Decision:** `write_batch` takes an ordered list of ops. The module first
 resolves every target and validates every index and length against a
 ledger of lengths - initialised from the document under a read
 transaction, then advanced op by op as if the ops had applied - and
@@ -373,15 +381,15 @@ read between two writes has to decide whether it sees the open
 transaction. A batch keeps every call self-contained, lets the module
 validate the whole write before any of it applies, and makes "one
 `applyDelta` is one transaction" true with no scope at all: a single
-`TEXT_APPLY_DELTA` op is one `write` call. The scope in D7 exists for
+`TEXT_APPLY_DELTA` op is one `write_batch` call. The scope in D7 exists for
 composing several ops, not for atomicity of one.
 
 ### D7 — The write scope: `WriteTxn`
 
 **Decision:** a `WriteTxn` is the Go side of a batch. It takes the
 `Doc`'s mutex when opened, records ops as the write methods are
-called, and on `Commit` encodes them and makes one `write` call - one
-yrs transaction - then releases the mutex. `Discard` releases the
+called, and on `Commit` encodes them and makes one `write_batch` call -
+one yrs transaction - then releases the mutex. `Discard` releases the
 mutex and applies nothing, at no cost, because nothing was applied.
 
 ```go
@@ -498,7 +506,7 @@ batch op encoding (D6), and the offset kind (D8).
 A consumer whose `yrs.wasm` and binding disagree sees it at the first
 `New()` or `NewWithClientID()`: `newInstance` checks exports before it
 checks the version, so a stale module fails with
-`yrs.wasm does not export "write"; the module is stale`, and a module
+`yrs.wasm does not export "write_batch"; the module is stale`, and a module
 that has the exports but the wrong version fails with
 `yrs.wasm has ABI version 1, this binding needs 2`. Either surfaces as
 the panic `New` already documents, `goyjs: create document: …`, before

@@ -58,15 +58,16 @@ internal/lib0/           lib0 varuint/varstring primitives, shared by the awaren
 testdata/node/           the yjs + y-protocols conformance helper
 ```
 
-The crate exports about a dozen functions, shaped for a Go caller:
-buffers in and out of linear memory, integer handles for documents, and
-one tagged binary tree format in which document content crosses in both
-directions. Transactions never cross; each call opens and commits its
-own. One wasm instance serves one `Doc` — an instance is
-single-threaded, which is why calls queue on the document's mutex — and
-dropping the instance in `Close` is how memory comes back. A yrs panic
-is a trap, which wazero reports as an error from the call that caused
-it.
+The crate exports a couple of dozen functions, shaped for a Go caller:
+buffers in and out of linear memory, integer handles for documents, one
+tagged binary tree format in which document content crosses in both
+directions, and a batch format for writes. Transactions never cross;
+each call opens and commits its own, and a batch of writes is one call
+and one transaction. One wasm instance serves one `Doc` — an instance
+is single-threaded, which is why calls queue on the document's mutex —
+and dropping the instance in `Close` is how memory comes back. A yrs
+panic is a trap, which wazero reports as an error from the call that
+caused it.
 
 [`docs/abi.md`](docs/abi.md) specifies all of it. The module and the
 binding are one contract: a change to either side lands with the other

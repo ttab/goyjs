@@ -4,10 +4,12 @@
 //! one on failure. Exports that return a status return the code
 //! directly; exports that return a buffer return 0 and leave the code to
 //! `last_error_code`. Either way the message is fetched with
-//! `last_error`. The memory and introspection exports - `mem_alloc`,
-//! `mem_free`, `abi_version`, `last_error_code`, `last_error` - leave
-//! the state alone, so a caller can free a buffer or read the code and
-//! then still read the message. See docs/abi.md §"Errors".
+//! `last_error`, and for a refused `write_batch` the index of the op
+//! that was refused with `last_error_index`. The memory and
+//! introspection exports - `mem_alloc`, `mem_free`, `abi_version`,
+//! `last_error_code`, `last_error`, `last_error_index` - leave the
+//! state alone, so a caller can free a buffer or read the code and then
+//! still read the message. See docs/abi.md §"Errors".
 
 use std::cell::RefCell;
 
@@ -20,7 +22,7 @@ pub const OK: i32 = 0;
 pub const BAD_HANDLE: i32 = 1;
 /// An argument was malformed: a name or key that is not UTF-8, a path
 /// or input encoding that does not parse, an input tag that cannot be
-/// written.
+/// written, an op applied to a target of the wrong kind.
 pub const INVALID_ARGUMENT: i32 = 2;
 /// An update or state vector could not be decoded. The message carries
 /// the decoder's detail.
@@ -29,19 +31,46 @@ pub const DECODE: i32 = 3;
 pub const APPLY: i32 = 4;
 /// An allocation failed.
 pub const OUT_OF_MEMORY: i32 = 5;
+/// A ref names an item the document does not hold, that is not a
+/// shared type, or that has been deleted. A normal outcome of
+/// concurrent editing: the caller re-reads.
+pub const STALE_REF: i32 = 6;
+/// An index or length falls outside the target's current length. The
+/// caller's own arithmetic is wrong, or its view is stale.
+pub const OUT_OF_RANGE: i32 = 7;
 
-/// A failed call: the code the export returns and the message
-/// `last_error` hands out.
+/// The index `last_error_index` reports when a failure is not
+/// attributable to one op of a batch.
+pub const NO_INDEX: i64 = -1;
+
+/// A failed call: the code the export returns, the message `last_error`
+/// hands out, and the index of the op a `write_batch` refused, or
+/// `NO_INDEX`.
 #[derive(Debug)]
 pub struct Failure {
     pub code: i32,
     pub message: String,
+    pub index: i64,
+}
+
+impl Failure {
+    /// Attributes the failure to op `index` of a batch. A failure that
+    /// already names an op keeps it: the innermost attribution is the
+    /// one made where the op was being read or checked.
+    pub fn at(mut self, index: usize) -> Self {
+        if self.index == NO_INDEX {
+            self.index = i64::try_from(index).unwrap_or(NO_INDEX);
+        }
+
+        self
+    }
 }
 
 pub fn fail(code: i32, message: impl Into<String>) -> Failure {
     Failure {
         code,
         message: message.into(),
+        index: NO_INDEX,
     }
 }
 
@@ -65,7 +94,7 @@ impl From<yrs::error::UpdateError> for Failure {
 }
 
 thread_local! {
-    static LAST: RefCell<(i32, String)> = const { RefCell::new((OK, String::new())) };
+    static LAST: RefCell<(i32, String, i64)> = const { RefCell::new((OK, String::new(), NO_INDEX)) };
 }
 
 /// Forgets the previous call's error. Called on entry to every export
@@ -75,6 +104,7 @@ pub fn clear() {
         let mut l = l.borrow_mut();
         l.0 = OK;
         l.1.clear();
+        l.2 = NO_INDEX;
     });
 }
 
@@ -84,6 +114,7 @@ pub fn record(f: &Failure) {
         l.0 = f.code;
         l.1.clear();
         l.1.push_str(&f.message);
+        l.2 = f.index;
     });
 }
 
@@ -147,4 +178,13 @@ pub extern "C" fn last_error() -> u64 {
 
         pack(l.1.as_ptr() as u32, l.1.len() as u32)
     })
+}
+
+/// The index of the op the last failed `write_batch` refused, or -1
+/// when the last call succeeded or its failure is not attributable to
+/// one op: a bad handle, a batch that does not parse at the top level,
+/// a root name that is not UTF-8.
+#[no_mangle]
+pub extern "C" fn last_error_index() -> i64 {
+    LAST.with(|l| l.borrow().2)
 }

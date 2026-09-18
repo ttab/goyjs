@@ -39,8 +39,16 @@ never the module.
 - **No transaction handles.** Every export opens the yrs transaction it
   needs and commits it before returning. The Go binding's `ReadTxn` is
   its own mutex and cache, not module state, and a write is a single
-  call that needs no scope at all. That is what lets a read hold
-  nothing across calls and a trap leave nothing to clean up.
+  call: a batch of ops validated whole and applied as one transaction.
+  That is what lets a read hold nothing across calls and a trap leave
+  nothing to clean up.
+- **Offsets are UTF-16 code units.** The document is created with
+  yrs's `OffsetKind::Utf16`, so every index and length that crosses the
+  boundary - in text ops, in deltas, in the length a text payload
+  carries - counts what yjs counts. An embedded value counts as one
+  unit. The setting reaches nothing on the wire: yrs computes block
+  lengths and clocks in UTF-16 regardless, so updates, diffs and state
+  vectors are the same bytes whichever kind a store was created with.
 
 ## Calling conventions
 
@@ -63,9 +71,11 @@ larger crosses through linear memory:
 - **Allocation layout.** Every buffer the module hands out or accepts
   is exactly `len` bytes at alignment 1, which is why `mem_free` needs
   the length and no header. A buffer is freed once.
-- **Why `mem_`.** The memory exports carry a prefix because bare `free`
-  is a libc symbol in the wasi sysroot the module links against, and a
-  second definition would clash at link time.
+- **Why `mem_` and `write_batch`.** The memory exports carry a prefix
+  because bare `free` is a libc symbol in the wasi sysroot the module
+  links against, and a second definition would clash at link time. The
+  batch export carries a suffix for the same reason: bare `write` is
+  `write(2)`, and a second definition takes over the C library's.
 
 ## Errors
 
@@ -73,23 +83,33 @@ larger crosses through linear memory:
 | --- | --- | --- |
 | 0 | `OK` | The call succeeded. |
 | 1 | `BAD_HANDLE` | The document handle was never returned by `doc_new`, or has been destroyed. |
-| 2 | `INVALID_ARGUMENT` | An argument could not be read: a name or key that is not UTF-8, a tree or path that does not parse, an input tag that cannot be written, a client ID outside the 53-bit range, an unknown root kind. |
+| 2 | `INVALID_ARGUMENT` | An argument could not be read or does not fit its target: a name that is not UTF-8, a tree, path or batch that does not parse, an input that cannot be written, an op on a type of the wrong kind, a client ID outside the 53-bit range, an unknown root kind. |
 | 3 | `DECODE` | An update or state vector is not one. The message carries the yrs decoder's detail. |
 | 4 | `APPLY` | The update decoded but could not be integrated. The document's state is unspecified afterwards, as it is with yrs itself. |
 | 5 | `OUT_OF_MEMORY` | The decoder could not allocate. `mem_alloc` signals its own failure by returning 0 and does not set a code. |
+| 6 | `STALE_REF` | A ref names an item the document does not hold, that is not a shared type, or that has been deleted. |
+| 7 | `OUT_OF_RANGE` | An index or length falls outside the target's current length. |
+
+`STALE_REF` and `OUT_OF_RANGE` are separate because a caller must tell
+them apart: a stale ref is a normal outcome of concurrent editing - a
+peer deleted the block, a lost concurrent create replaced the field -
+and the response is to re-read, while an out-of-range index is the
+caller's own arithmetic and the response is a bug report.
 
 Status-returning exports return the code. Buffer- and value-returning
 exports return 0 and leave the code to `last_error_code()`. In both
 cases `last_error()` returns the message as a packed `(ptr, len)` pair,
 or 0 when the last call succeeded. The message bytes belong to the
 module: they are valid until the next document export runs and must not
-be passed to `mem_free`.
+be passed to `mem_free`. `last_error_index()` returns the index of the
+op a failed `write_batch` refused, or -1 when the last call succeeded
+or its failure is not attributable to one op.
 
 Every document export clears the error state on entry, so a stale
 message is never read as this call's. `mem_alloc`, `mem_free`,
-`abi_version`, `last_error_code` and `last_error` leave the state
-alone, so a caller can free a buffer, read the code and then still read
-the message.
+`abi_version`, `last_error_code`, `last_error` and `last_error_index`
+leave the state alone, so a caller can free a buffer, read the code and
+then still read the message.
 
 ## Exports
 
@@ -97,10 +117,10 @@ the message.
 
 | Export | Returns | Purpose |
 | --- | --- | --- |
-| `abi_version()` | `u32` | The version of this document, currently `1`. The binding checks it at load so a module rebuilt from older source fails loudly. |
+| `abi_version()` | `u32` | The version of this document, currently `2`. The binding checks it at load so a module rebuilt from older source fails loudly. |
 | `mem_alloc(len: u32)` | `u32` pointer | A buffer for the caller to write into. 0 for a zero length or when allocation fails. |
 | `mem_free(ptr: u32, len: u32)` | - | Frees a buffer from `mem_alloc` or a result. A zero pointer or length is a no-op. |
-| `doc_new(client_id: u64)` | `u32` handle | Creates a document. `0` asks yrs to generate a client ID, as `Doc::new` does; any value up to 2^53-1 is used as is; larger is `INVALID_ARGUMENT`, because yrs would silently mask it and the ID would read back different. Returns 0 on failure. |
+| `doc_new(client_id: u64)` | `u32` handle | Creates a document counting offsets in UTF-16 code units. `0` asks yrs to generate a client ID; any value up to 2^53-1 is used as is; larger is `INVALID_ARGUMENT`, because yrs would mask it and the ID would read back different. Returns 0 on failure. |
 | `doc_destroy(doc)` | status | Drops the document. The handle is dead; its slot may be reused by a later `doc_new`. |
 | `doc_client_id(doc)` | `u64` | The document's client ID. 0 with `BAD_HANDLE` for a dead handle. |
 | `apply_v1(doc, ptr, len)` | status | Applies a lib0 v1 update. |
@@ -111,11 +131,14 @@ the message.
 | `diff_v1(doc, sv_ptr, sv_len)` | buffer | Everything the document holds that the given v1 state vector does not, as a v1 update. An empty state vector means everything. `DECODE` if the vector does not parse. |
 | `diff_v2(doc, sv_ptr, sv_len)` | buffer | As `diff_v1`, as a v2 update. The state vector is still v1 encoded; there is only one state vector format. |
 | `export(doc, root_kind: u32, root_ptr, root_len, path_ptr, path_len)` | buffer | The value at a key path under a named root, as an encoded tree. See below. |
-| `map_set(doc, root_ptr, root_len, key_ptr, key_len, input_ptr, input_len, origin_ptr, origin_len)` | status | Sets a key in the named root YMap to the decoded input tree, replacing any previous value. Creates the root if absent. |
-| `map_delete(doc, root_ptr, root_len, key_ptr, key_len, origin_ptr, origin_len)` | status | Removes a key from the named root YMap. A missing key, or an absent root, is a successful no-op. |
-| `array_push(doc, root_ptr, root_len, input_ptr, input_len, origin_ptr, origin_len)` | status | Appends the decoded input tree to the named root YArray. Creates the root if absent. |
+| `export_ref(doc, client: u64, clock: u32)` | buffer | The subtree of the nested type held by item `(client, clock)`, or `UNDEFINED` if there is no such item, it is not a shared type, or it is deleted. |
+| `write_batch(doc, ops_ptr, ops_len, origin_ptr, origin_len)` | status | Applies a batch of write ops as one yrs transaction, or refuses the whole batch. See "Batch encoding". |
+| `map_set(doc, root_ptr, root_len, key_ptr, key_len, input_ptr, input_len, origin_ptr, origin_len)` | status | The one-op form of `write_batch` with `MAP_SET` on a root YMap: sets the key to the decoded input tree, replacing any previous value. |
+| `map_delete(doc, root_ptr, root_len, key_ptr, key_len, origin_ptr, origin_len)` | status | The one-op form of `write_batch` with `MAP_DELETE` on a root YMap. A missing key, or an absent root, is a successful no-op. |
+| `array_push(doc, root_ptr, root_len, input_ptr, input_len, origin_ptr, origin_len)` | status | The one-op form of `write_batch` with `ARRAY_PUSH` on a root YArray. |
 | `last_error_code()` | `i32` | The code of the last failed document export, or 0. |
 | `last_error()` | packed `(ptr, len)` | The message of the last failed document export, or 0. Module-owned; do not free. |
+| `last_error_index()` | `i64` | The index of the op the last failed `write_batch` refused, or -1. |
 
 Notes on the write exports:
 
@@ -128,7 +151,11 @@ Notes on the write exports:
   yrs needs the store to itself to create a root type. Creating a root
   writes nothing to the document: an update produced afterwards
   contains the root only once something has been inserted under it,
-  which is also how yjs behaves.
+  which is also how yjs behaves. A refused batch may therefore have
+  created its root targets, and nothing observable has changed.
+- **The single-op exports** go through the same decoder, the same
+  validation and the same transaction as `write_batch`; there is one
+  write path.
 - The v1 apply exports do not special-case an empty buffer; the binding
   keeps its `ErrEmptyUpdate` check in front of them. An empty buffer
   decodes as `DECODE` if it does get through.
@@ -136,11 +163,15 @@ Notes on the write exports:
 ### `export`
 
 `root_kind` says what the named root is: `0` for a YMap, `1` for a
-YArray. yrs has no way to ask; the caller's `Doc.Map(name)` or
+YArray, `2` for a YText, `3` for a YXmlFragment - the four kinds yrs
+can name. yrs has no way to ask; the caller's `Doc.Map(name)` or
 `Doc.Array(name)` already knows. A root the document has never seen
-encodes as an empty container of that kind, which is what a yjs client
+encodes as an empty value of that kind, which is what a yjs client
 would see too, and **reading creates nothing**: the root stays absent
-and the state vector is unchanged.
+and the state vector is unchanged. A root `Y.XmlText` or
+`Y.XmlElement`, which yjs allows and yrs cannot name, is not
+addressable by root name; it is reached, like any nested type, through
+a value that holds it or through `export_ref`.
 
 The path descends from the root through nested YMaps by key and YArrays
 by index, and the value it arrives at is encoded whole - for a
@@ -150,7 +181,8 @@ materialised subtree is Go memory access, nested `ForEach` calls need
 no simultaneous iterators, and the cost is one host call per subtree
 instead of one per node. Rich types (YText, YXmlText, YXmlElement) are
 rendered to strings during the export, on the side that still has the
-document, so reading one is never a second call.
+document, and their structure - attributes, delta, children - is
+carried alongside, so reading one is never a second call.
 
 A segment that does not resolve - an absent key, an index past the
 end, a segment applied to a value that is not a container of the
@@ -158,22 +190,48 @@ matching kind - produces the `UNDEFINED` tag and no error. That is how
 `Map.Get` answers "not present" without inspecting a code. Errors from
 `export` mean the arguments could not be read at all.
 
+### `export_ref`
+
+Every shared type in an export carries a **ref**: the Yjs ID (client,
+clock) of the item that holds it. `export_ref` reads the subtree of the
+type that ref names, and the batch encoding's ref target writes into
+it. A ref stays valid while the item lives, whatever peers insert or
+delete around it, which is what makes it the right way to address a
+block a human is editing concurrently; a path such as "the embed at
+offset 412" is invalidated by every keystroke before it.
+
+`UNDEFINED` comes back for an ID the document does not hold, for one
+that holds a scalar rather than a shared type, and for a deleted type:
+yrs still resolves the ID of a deleted item until garbage collection,
+and the module checks the deletion flag so a caller never reads a
+subtree that no peer can see.
+
 ## Tree encoding
 
 Document content crosses the boundary in one format in both
-directions: `export` produces it, `map_set` and `array_push` consume it.
-It is a small tagged binary tree: a value is a tag byte followed by a
-payload whose shape the tag fixes. Variable-length payloads carry a
-**varuint** - a byte length for strings and bytes, an element count for
-containers - and nothing else is framed. Because the module and the
-binding ship in one commit, a decoder never meets a tag it does not
-know, so the format spends no bytes on making unknown nodes skippable.
+directions: `export` and `export_ref` produce it, `write_batch` and
+the single-op exports consume it. It is a small tagged binary tree: a value
+is a tag byte followed by a payload whose shape the tag fixes.
+Variable-length payloads carry a **varuint** - a byte length for
+strings and bytes, an element count for containers, attribute maps and
+deltas - and nothing else is framed. Because the module and the binding
+ship in one commit, a decoder never meets a tag it does not know, so
+the format spends no bytes on making unknown nodes skippable.
 
 ```text
 value     := tag:u8 payload
 varuint   := lib0 unsigned varint: 7 bits per byte, least significant
              first, high bit set on every byte but the last
 string    := varuint byte-length, that many bytes of UTF-8
+ref       := 0x00                                   no identity: a root type, or a value being written
+           | 0x01 varuint client, varuint clock      the ID of the item holding this nested type
+nattrs    := varuint count, count × (string key, value)   node attributes; the value is any tree value
+fattrs    := varuint count, count × (string key, value)   format attributes; the value is a JSON-tag value
+delta     := varuint count, count × op
+op        := 0x00 string text, fattrs               a text run
+           | 0x01 value, fattrs                     an embedded value
+           | 0x02 varuint n, fattrs                 retain n units, formatting them (input only)
+           | 0x03 varuint n                         delete n units (input only)
 ```
 
 | Tag | Name | Payload | yrs value |
@@ -187,12 +245,12 @@ string    := varuint byte-length, that many bytes of UTF-8
 | 6 | `BYTES` | varuint length, bytes | `Any::Buffer` |
 | 7 | `JSON_ARRAY` | varuint count, then count values | `Any::Array` - a JSON array stored as one value |
 | 8 | `JSON_MAP` | varuint count, then count × (string key, value) | `Any::Map` - a JSON object stored as one value |
-| 9 | `ARRAY` | varuint count, then count values | a YArray |
-| 10 | `MAP` | varuint count, then count × (string key, value) | a YMap |
-| 11 | `TEXT` | string: the text rendered plain | a YText |
-| 12 | `XML_ELEM` | string: the element serialised as XML | a YXmlElement |
-| 13 | `XML_TEXT` | string: the text rendered plain | a YXmlText |
-| 14 | `XML_FRAG` | none | a YXmlFragment; opaque |
+| 9 | `ARRAY` | `ref`, varuint count, then count values | a YArray |
+| 10 | `MAP` | `ref`, varuint count, then count × (string key, value) | a YMap |
+| 11 | `TEXT` | `ref`, string rendered, varuint len, `nattrs`, `delta` | a YText |
+| 12 | `XML_ELEM` | `ref`, string rendered, string tag, `nattrs`, varuint count, then count children | a YXmlElement |
+| 13 | `XML_TEXT` | `ref`, string rendered, varuint len, `nattrs`, `delta` | a YXmlText |
+| 14 | `XML_FRAG` | `ref`, varuint count, then count children | a YXmlFragment |
 | 15 | `DOC` | none | a subdocument; opaque |
 | 16 | `WEAK` | none | a weak link, only with the `weak` feature; opaque |
 
@@ -206,17 +264,41 @@ Things a reader has to know that the table does not say:
   write a decoder that expects `KindInt` for integers.
 - **Order.** Map entries come in yrs's iteration order, which is
   unspecified; two exports of the same document may differ in byte
-  order. Array elements are in array order. Nothing may compare two
+  order. The same holds for `nattrs` and `fattrs`. Array elements,
+  children and delta ops are in document order. Nothing may compare two
   encodings for equality.
 - **JSON values versus shared types.** `JSON_ARRAY` and `JSON_MAP` are
   single values whose children are all JSON-shaped; `ARRAY` and `MAP`
   are collaborative containers whose children may be anything. The
   distinction is goyjs's `KindJSONArray`/`KindJSONMap` against
   `KindArray`/`KindMap`, and it is preserved in both directions.
-- **Rich types carry the tag and the string.** A YText is tag `11` with
-  its rendered text, so the binding can report `KindText` and still
-  answer `RichString` from the same bytes. The three opaque kinds carry
-  no payload at all.
+- **The rendered string is yrs's `get_string`** for the type: plain
+  text for `TEXT`, the format-tagged rendering for `XML_TEXT`, the XML
+  serialisation for `XML_ELEM`. It comes first in the payload so the
+  binding can report the kind and answer `RichString` from the same
+  bytes. `XML_FRAG` carries no rendering.
+- **`len` is in UTF-16 code units** - yrs's `Text::len` for the node,
+  carried so a reader need not recompute it from the runs. An embed
+  counts as one unit.
+- **Two kinds of attribute, two value domains.** Node attributes
+  (`nattrs`; yjs `getAttribute`/`setAttribute`) may hold any tree
+  value, because yjs stores them through the same path as map entries
+  and a peer may legitimately store a shared type there. Format
+  attributes (`fattrs`; the `attributes` of a delta op) hold JSON
+  values only, because yjs's `ContentFormat` writes JSON. A format
+  attribute whose value is `NULL` removes that attribute over the range
+  it formats.
+- **A delta from an export holds only ops `0x00` and `0x01`**, packed
+  as yjs's `toDelta()` packs them: adjacent text with equal format
+  attributes is one run, an embed is always its own op, and a run with
+  no attributes has an `fattrs` count of 0.
+- **An embedded value is any tree value.** A JSON-tag value is a
+  `ContentEmbed` (yjs `insertEmbed(index, {…})`); a shared-type tag is a
+  `ContentType`, carried recursively with its own `ref`, so a reader of
+  a `TEXT` or `XML_TEXT` delta must be prepared for `MAP`, `ARRAY`,
+  `TEXT`, `XML_ELEM`, `XML_TEXT` and `XML_FRAG` as embeds.
+- **Children of `XML_ELEM` and `XML_FRAG`** are `XML_TEXT`, `XML_ELEM`
+  or `XML_FRAG` values in document order.
 - **Counts are exact.** The module collects a container's children
   before writing the count, so the count is the number of values that
   follow, whatever the container's `len` reports.
@@ -226,25 +308,122 @@ Things a reader has to know that the table does not say:
 
 ### Input subset
 
-`map_set` and `array_push` accept the same format with these rules:
+A value being written - the payload of `MAP_SET`, `ARRAY_INSERT`,
+`ARRAY_PUSH`, `TEXT_INSERT_EMBED`, `ATTR_SET`, `XML_INSERT` and
+`XML_PUSH`, an embed inside a delta, an attribute value - is the same
+format with these rules:
 
-- The buffer holds exactly one value. Trailing bytes are
-  `INVALID_ARGUMENT`; they mean the two sides disagree about the
+- A single-op export's buffer holds exactly one value. Trailing bytes
+  are `INVALID_ARGUMENT`; they mean the two sides disagree about the
   format.
 - `UNDEFINED`, `NULL`, `BOOL`, `INT`, `FLOAT`, `STRING`, `BYTES`,
   `JSON_ARRAY` and `JSON_MAP` become the corresponding `Any`. Inside a
   `JSON_ARRAY` or `JSON_MAP`, only these tags may appear.
-- `ARRAY` and `MAP` become nested YArray and YMap prelims, recursively;
-  their children may be any accepted tag, so a `MAP` may hold a `TEXT`.
-- `TEXT` becomes a YText prelim with the given initial string.
-- `XML_ELEM`, `XML_TEXT`, `XML_FRAG`, `DOC` and `WEAK` are read-only
-  renderings and are refused with `INVALID_ARGUMENT`.
+- `ARRAY` and `MAP` become nested YArray and YMap, recursively; their
+  children may be any accepted tag, so a `MAP` may hold an `XML_TEXT`.
+- `TEXT` and `XML_TEXT` are created empty, given their node attributes,
+  and then have their delta applied, in that order. A retain or delete
+  in the delta may only address what earlier ops of the same delta
+  inserted; running past that is `OUT_OF_RANGE`.
+- `XML_ELEM` is created with its tag and attributes and its children
+  pushed in order; `XML_FRAG` likewise. A child that is not an
+  `XML_TEXT`, `XML_ELEM` or `XML_FRAG` is `INVALID_ARGUMENT`.
+- The fields only the module can fill are written empty: `ref` is
+  `0x00`, the rendered string is empty, `len` is 0. A non-empty one is
+  `INVALID_ARGUMENT`, since it means an export is being echoed back as
+  input, which is not a supported way to copy a node.
+- `fattrs` values are JSON tags only; a shared-type tag or `UNDEFINED`
+  there is `INVALID_ARGUMENT`. `UNDEFINED` as a node attribute value or
+  as an embed is refused too: yjs stores it but reads it as absent, so
+  writing one is a caller bug.
+- `DOC` and `WEAK` cannot be written and are refused with
+  `INVALID_ARGUMENT`.
 - Nesting deeper than 256 levels is refused, so a corrupt buffer is an
   error and not a stack overflow, which would trap the instance. No
   legitimate `Input` approaches the limit.
 - A container's count is checked against the bytes remaining before it
   drives an allocation, so a corrupt count cannot reserve gigabytes
   before the first element read fails.
+
+## Batch encoding
+
+`write_batch` takes an ordered list of ops. The module first creates any root
+targets, then resolves every ref and validates every index and length
+against a ledger of lengths - initialised from the document under a
+read transaction, then advanced op by op as if the ops had applied -
+and only then opens one `transact_mut`, applies the ops in order and
+commits. A refused batch has changed nothing, and `last_error_index`
+names the op refused.
+
+```text
+batch   := varuint count, count × wop
+wop     := kind:u8, target, payload
+target  := 0x00 root_kind:u8, string name      a named root, created if absent
+         | 0x01 varuint client, varuint clock   a nested type by ref
+```
+
+`root_kind` takes the values `export` takes: `0` YMap, `1` YArray, `2`
+YText, `3` YXmlFragment.
+
+| Kind | Name | Target | Payload |
+| --- | --- | --- | --- |
+| 0 | `MAP_SET` | YMap | string key, value |
+| 1 | `MAP_DELETE` | YMap | string key |
+| 2 | `ARRAY_INSERT` | YArray | varuint index, value |
+| 3 | `ARRAY_PUSH` | YArray | value |
+| 4 | `ARRAY_DELETE` | YArray | varuint index, varuint n |
+| 5 | `TEXT_INSERT` | YText, YXmlText | varuint index, string text, then `0x00`, or `0x01` and `fattrs` |
+| 6 | `TEXT_INSERT_EMBED` | YText, YXmlText | varuint index, value, `fattrs` |
+| 7 | `TEXT_DELETE` | YText, YXmlText | varuint index, varuint n |
+| 8 | `TEXT_FORMAT` | YText, YXmlText | varuint index, varuint n, `fattrs` |
+| 9 | `TEXT_APPLY_DELTA` | YText, YXmlText | `delta` |
+| 10 | `ATTR_SET` | YText, YXmlText, YXmlElement | string key, value |
+| 11 | `ATTR_REMOVE` | YText, YXmlText, YXmlElement | string key |
+| 12 | `XML_INSERT` | YXmlElement, YXmlFragment | varuint index, value |
+| 13 | `XML_PUSH` | YXmlElement, YXmlFragment | value |
+| 14 | `XML_DELETE` | YXmlElement, YXmlFragment | varuint index, varuint n |
+
+Semantics, following yjs where yjs is the answer:
+
+- **`TEXT_INSERT` with `0x00` inherits** the formatting in force at
+  the index, as `Y.Text.insert(index, text)` without attributes does.
+  With `0x01` the run gets exactly the given attributes, and an empty
+  `fattrs` means unformatted: every attribute in force that the op
+  does not name is negated, as yjs's `insertText` does.
+- **`TEXT_APPLY_DELTA` is yjs `applyDelta`** with its default options:
+  every insert is explicit (`op.attributes || {}`), a retain formats
+  its range, a delete deletes. The cursor starts at 0, advances by the
+  UTF-16 length of an inserted run, by 1 for an embed and by `n` for a
+  retain, and does not move for a delete. An embedded shared value is
+  integrated, given its attributes and then filled from its own delta,
+  recursively, inside the same transaction. Nothing is stripped from a
+  trailing newline; yjs's `sanitize` option is not reproduced.
+- **`TEXT_FORMAT` with a `NULL` value removes** that attribute over
+  the range. A zero-length format changes nothing, as in yjs.
+- **`ATTR_SET` on a YText or YXmlText** is yjs `setAttribute` on the
+  type.
+- **`MAP_DELETE` of an absent key** is a successful no-op. `ARRAY_PUSH`
+  and `XML_PUSH` exist as their own kinds because a caller composing a
+  batch does not know the length after its own earlier ops without
+  recomputing it.
+
+Validation is stricter than yjs at the edges, on purpose:
+
+- An index greater than the target's length, or an index plus length
+  past the end, is `OUT_OF_RANGE`, where yjs appends, truncates or
+  inserts newlines and yrs would panic in `remove_range`. An index past
+  the end is a view a peer has already changed; placing the text
+  somewhere else is the failure the ref model exists to prevent.
+- A ref to a deleted type is `STALE_REF`, where yjs accepts the write
+  and shows nothing for it.
+- An op applied to a type of the wrong kind - a text op on a map, a
+  child op on a text - is `INVALID_ARGUMENT`; refs never change kind,
+  so this is a caller bug.
+- A ref created by an earlier op **in the same batch** cannot be
+  addressed by a later op, because the ID does not exist until
+  integration. Creation is therefore total: a `TEXT`, `XML_TEXT` or
+  `XML_ELEM` input carries its whole content, and the new node's ref is
+  read from the next export.
 
 ## Path encoding
 
@@ -284,3 +463,8 @@ module matches the committed source on every push.
 `wasm-opt` is not part of the pipeline. It would take some size off the
 module at the cost of a second pinned tool; the Cargo profile already
 brings the module to a little over 400 KB.
+
+The crate's own tests (`rust/src/tests.rs`) run natively against yrs
+with `cargo test` in the same image; they check the encodings and the
+write path. Wire compatibility with the reference yjs is proven by the
+Go conformance suite against the built module.

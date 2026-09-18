@@ -454,7 +454,7 @@ func TestTreeDecoderScalars(t *testing.T) {
 	e.WriteVarString("l")
 	e.WriteBytes([]byte{tagJSONArray, 2, tagString})
 	e.WriteVarString("s")
-	e.WriteBytes([]byte{tagXMLFrag})
+	e.WriteBytes([]byte{tagXMLFrag, refRoot, 0})
 
 	v, err := decodeTree(e.Bytes())
 	if err != nil {
@@ -507,18 +507,90 @@ func TestTreeDecoderScalars(t *testing.T) {
 	}
 }
 
+// TestTreeDecoderRichPayloads walks the payloads of the rich tags -
+// ref, rendered string, length, attributes, delta, tag and children -
+// and checks that the decoder lands at the end of each and reports the
+// rendered string, which is what RichString answers from.
+func TestTreeDecoderRichPayloads(t *testing.T) {
+	var e lib0.Encoder
+
+	// A root YXmlFragment holding one element with an attribute and
+	// a text child; the text's delta has a formatted run and an
+	// embedded JSON value.
+	e.WriteBytes([]byte{tagXMLFrag, refRoot, 1})
+
+	e.WriteBytes([]byte{tagXMLElem, refNested, 7, 3})
+	e.WriteVarString("<p id=\"x\">hi</p>")
+	e.WriteVarString("p")
+	e.WriteVarUint(1)
+	e.WriteVarString("id")
+	e.WriteBytes([]byte{tagString})
+	e.WriteVarString("x")
+	e.WriteVarUint(1)
+
+	e.WriteBytes([]byte{tagXMLText, refNested, 7, 4})
+	e.WriteVarString("hi")
+	e.WriteVarUint(3)
+	e.WriteVarUint(0)
+	e.WriteVarUint(2)
+	e.WriteBytes([]byte{opText})
+	e.WriteVarString("hi")
+	e.WriteVarUint(1)
+	e.WriteVarString("bold")
+	e.WriteBytes([]byte{tagBool, 1})
+	e.WriteBytes([]byte{opEmbed, tagJSONMap, 0, 0})
+
+	v, err := decodeTree(e.Bytes())
+	if err != nil {
+		t.Fatalf("decodeTree: %v", err)
+	}
+
+	if v.Kind() != KindXMLFrag {
+		t.Fatalf("kind = %s, want %s", v.Kind(), KindXMLFrag)
+	}
+
+	if _, ok := v.RichString(); ok {
+		t.Error("RichString reported a string form for KindXMLFrag; want false")
+	}
+
+	// The same element on its own, so its rendering is observable.
+	var single lib0.Encoder
+
+	single.WriteBytes([]byte{tagText, refRoot})
+	single.WriteVarString("plain")
+	single.WriteVarUint(5)
+	single.WriteVarUint(0)
+	single.WriteVarUint(1)
+	single.WriteBytes([]byte{opText})
+	single.WriteVarString("plain")
+	single.WriteVarUint(0)
+
+	tv, err := decodeTree(single.Bytes())
+	if err != nil {
+		t.Fatalf("decodeTree(text): %v", err)
+	}
+
+	if got, ok := tv.RichString(); !ok || got != "plain" {
+		t.Errorf("RichString = %q, %v; want %q, true", got, ok, "plain")
+	}
+}
+
 // TestTreeDecoderRejectsCorruption: a short or trailing buffer is an
 // error, and a huge count does not allocate before failing.
 func TestTreeDecoderRejectsCorruption(t *testing.T) {
 	cases := map[string][]byte{
-		"empty":         {},
-		"unknown tag":   {200},
-		"short int":     {tagInt, 1, 2},
-		"short string":  {tagString, 5, 'a'},
-		"trailing":      {tagNull, tagNull},
-		"huge count":    {tagArray, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
+		"empty":        {},
+		"unknown tag":  {200},
+		"short int":    {tagInt, 1, 2},
+		"short string": {tagString, 5, 'a'},
+		"trailing":     {tagNull, tagNull},
+		"bad ref":      {tagMap, 7, 0},
+		"retain in export": {
+			tagText, refRoot, 0, 0, 0, 1, opRetain, 1, 0,
+		},
+		"huge count":    {tagArray, refRoot, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
 		"huge bytes":    {tagBytes, 0xff, 0xff, 0xff, 0xff, 0x0f, 1},
-		"varuint 65bit": {tagArray, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
+		"varuint 65bit": {tagArray, refRoot, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01},
 	}
 
 	for name, buf := range cases {
@@ -529,15 +601,17 @@ func TestTreeDecoderRejectsCorruption(t *testing.T) {
 }
 
 // TestEncodeInputMatchesSpec pins the input encoding against
-// docs/abi.md by bytes, since the Rust decoder is the other half. The
-// zero Input is an empty string, as it has always been.
+// docs/abi.md by bytes, since the Rust decoder is the other half. A
+// container being written carries the root ref marker, since it has
+// no identity until it is integrated. The zero Input is an empty
+// string, as it has always been.
 func TestEncodeInputMatchesSpec(t *testing.T) {
 	got := encodeInput(ArrayValue(String("ab"), MapValue(map[string]Input{"k": String("")}), Input{}))
 
 	want := []byte{
-		tagArray, 3,
+		tagArray, refRoot, 3,
 		tagString, 2, 'a', 'b',
-		tagMap, 1, 1, 'k', tagString, 0,
+		tagMap, refRoot, 1, 1, 'k', tagString, 0,
 		tagString, 0,
 	}
 
