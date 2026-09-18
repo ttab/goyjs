@@ -22,6 +22,11 @@
 //! the instance, wazero reports the trap as an error, and the Go side
 //! discards the Doc.
 //!
+//! Positions - yjs relative positions, yrs sticky indexes - cross as
+//! scalars: `position_at` answers the anchor of an index in a sequence
+//! and `position_resolve` maps an anchor back onto the document,
+//! through `position.rs`.
+//!
 //! Every index and length that crosses the boundary is in UTF-16 code
 //! units. The document is created with `OffsetKind::Utf16` so that an
 //! index means the same thing here as it does to a yjs peer.
@@ -32,6 +37,7 @@ mod input;
 mod ledger;
 mod mem;
 mod path;
+mod position;
 mod refs;
 mod tree;
 mod write;
@@ -55,7 +61,7 @@ use write::{type_name, ROOT_ARRAY, ROOT_MAP, ROOT_TEXT, ROOT_XML_FRAGMENT};
 /// Version of the export set and the encodings. The Go binding checks
 /// it at load so a module rebuilt from older source fails loudly
 /// instead of misreading a tree.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
@@ -282,6 +288,20 @@ pub extern "C" fn export(
 /// this document - is read as asked, which is how yjs treats a root it
 /// has only seen as an abstract type.
 fn root_out(name: &str, branch: BranchPtr, kind: u8) -> Result<Out, Failure> {
+    let branch = root_branch(name, branch, kind)?;
+
+    Ok(match kind {
+        ROOT_MAP => Out::YMap(MapRef::from(branch)),
+        ROOT_ARRAY => Out::YArray(ArrayRef::from(branch)),
+        ROOT_TEXT => Out::YText(TextRef::from(branch)),
+        _ => Out::YXmlFragment(XmlFragmentRef::from(branch)),
+    })
+}
+
+/// The kind check behind `root_out`, for callers that want the branch
+/// itself: the branch is refused unless it is of the kind asked for or
+/// has no kind yet.
+fn root_branch(name: &str, branch: BranchPtr, kind: u8) -> Result<BranchPtr, Failure> {
     let want = match kind {
         ROOT_MAP => TypeRef::Map,
         ROOT_ARRAY => TypeRef::Array,
@@ -301,12 +321,7 @@ fn root_out(name: &str, branch: BranchPtr, kind: u8) -> Result<Out, Failure> {
         ));
     }
 
-    Ok(match kind {
-        ROOT_MAP => Out::YMap(MapRef::from(branch)),
-        ROOT_ARRAY => Out::YArray(ArrayRef::from(branch)),
-        ROOT_TEXT => Out::YText(TextRef::from(branch)),
-        _ => Out::YXmlFragment(XmlFragmentRef::from(branch)),
-    })
+    Ok(branch)
 }
 
 /// The tag an empty root of the kind encodes as.
@@ -364,6 +379,68 @@ pub extern "C" fn write_batch(
         let doc = handles::get(doc)?;
 
         write::apply(&doc, ops, origin)
+    })
+}
+
+/// The anchor of a position at `index` in a sequence, computed as
+/// yjs's `createRelativePositionFromTypeIndex` computes it. `target`
+/// is the batch encoding's target: a named root - not created if
+/// absent, and then empty - or a nested type by ref. `assoc < 0` is
+/// `Before`. The result is the position encoding's `anchor`: the ID
+/// of the unit at the index, or a marker for the type itself when the
+/// index is at the end with `After` or the sequence is empty.
+///
+/// `INVALID_ARGUMENT` for a target that does not parse, a map, or a
+/// root of another kind; `STALE_REF` for a nested target that is gone;
+/// `OUT_OF_RANGE` for an index past the end or inside a surrogate
+/// pair.
+#[no_mangle]
+pub extern "C" fn position_at(
+    doc: u32,
+    target_ptr: u32,
+    target_len: u32,
+    index: u32,
+    assoc: i32,
+) -> u64 {
+    run_buffer(|| {
+        let target = write::decode_target_alone(unsafe { mem::bytes(target_ptr, target_len) })?;
+        let doc = handles::get(doc)?;
+        let txn = doc.transact();
+
+        position::at(&txn, &target, index, assoc)
+    })
+}
+
+/// The type and offset a position maps to now, computed as yjs's
+/// `createAbsolutePositionFromRelativePosition` computes them. `scope`
+/// is `0` for an item anchor and `2` for a nested-type anchor, both
+/// read from `client` and `clock`; `1` for a root anchor, read from
+/// `name`. `assoc < 0` is `Before`. The result is the position
+/// encoding's `resolved`: the type's kind and identity, the offset, and
+/// whether the anchored unit has been deleted.
+///
+/// `INVALID_ARGUMENT` for an unknown scope, a name that is not UTF-8
+/// or a position into a map; `UNSEEN` when the document has not
+/// received the item the position names; `STALE_REF` when it has been
+/// garbage-collected or the type it lies in is deleted; `OUT_OF_RANGE`
+/// when the offset falls inside a surrogate pair, which only a producer
+/// without this binding's check can have made.
+#[no_mangle]
+pub extern "C" fn position_resolve(
+    doc: u32,
+    scope: u32,
+    client: u64,
+    clock: u32,
+    name_ptr: u32,
+    name_len: u32,
+    assoc: i32,
+) -> u64 {
+    run_buffer(|| {
+        let name = utf8("root name", unsafe { mem::bytes(name_ptr, name_len) })?;
+        let doc = handles::get(doc)?;
+        let txn = doc.transact();
+
+        position::resolve(&txn, scope, client, clock, name, assoc)
     })
 }
 

@@ -91,6 +91,7 @@ larger crosses through linear memory:
 | 5 | `OUT_OF_MEMORY` | The decoder could not allocate. `mem_alloc` signals its own failure by returning 0 and does not set a code. |
 | 6 | `STALE_REF` | A ref names an item the document does not hold, that is not a shared type, or that has been deleted - by a peer, or by an earlier op of the same batch. |
 | 7 | `OUT_OF_RANGE` | An index or length falls outside the target's current length, or an index falls between the two UTF-16 units of a surrogate pair. |
+| 8 | `UNSEEN` | A position names an item `(client, clock)` at or beyond the document's state for that client: the document has not received it. The response is to sync and resolve again; it is distinct from `STALE_REF`, which says the item was there and is gone. |
 
 `STALE_REF` and `OUT_OF_RANGE` are separate because a caller must tell
 them apart: a stale ref is a normal outcome of concurrent editing - a
@@ -119,7 +120,7 @@ then still read the message.
 
 | Export | Returns | Purpose |
 | --- | --- | --- |
-| `abi_version()` | `u32` | The version of this document, currently `2`. The binding checks it at load so a module rebuilt from older source fails loudly. |
+| `abi_version()` | `u32` | The version of this document, currently `3`. The binding checks it at load so a module rebuilt from older source fails loudly. |
 | `mem_alloc(len: u32)` | `u32` pointer | A buffer for the caller to write into. 0 for a zero length or when allocation fails. |
 | `mem_free(ptr: u32, len: u32)` | - | Frees a buffer from `mem_alloc` or a result. A zero pointer or length is a no-op. |
 | `doc_new(client_id: u64)` | `u32` handle | Creates a document counting offsets in UTF-16 code units. `0` asks yrs to generate a client ID; any value up to 2^53-1 is used as is; larger is `INVALID_ARGUMENT`, because yrs would mask it and the ID would read back different. Returns 0 on failure. |
@@ -135,6 +136,8 @@ then still read the message.
 | `export(doc, root_kind: u32, root_ptr, root_len, path_ptr, path_len)` | buffer | The value at a key path under a named root, as an encoded tree. See below. |
 | `export_ref(doc, client: u64, clock: u32)` | buffer | The subtree of the nested type held by item `(client, clock)`, or `UNDEFINED` if there is no such item, it is not a shared type, or it is deleted. |
 | `write_batch(doc, ops_ptr, ops_len, origin_ptr, origin_len)` | status | Applies a batch of write ops as one yrs transaction, or refuses the whole batch. The one write export. See "Batch encoding". |
+| `position_at(doc, target_ptr, target_len, index: u32, assoc: i32)` | buffer | The anchor of a position at `index` in the target sequence, computed as yjs computes it. `target` is the batch encoding's `target`; `assoc < 0` is `Before`. See "Position encodings". |
+| `position_resolve(doc, scope: u32, client: u64, clock: u32, name_ptr, name_len, assoc: i32)` | buffer | The type and offset a position maps to now. `scope` is `0` for an item anchor, `1` for a root anchor by `name`, `2` for a nested-type anchor. See "Position encodings". |
 | `last_error_code()` | `i32` | The code of the last failed document export, or 0. |
 | `last_error()` | packed `(ptr, len)` | The message of the last failed document export, or 0. Module-owned; do not free. |
 | `last_error_index()` | `i64` | The index of the op the last failed `write_batch` refused, or -1. |
@@ -484,6 +487,122 @@ segment := 0x00, string             a YMap key
 
 Trailing bytes and unknown segment kinds are `INVALID_ARGUMENT`.
 
+## Position encodings
+
+A position - yjs's relative position, yrs's sticky index - names a
+place in a sequence by the identity of what is there rather than by
+counting, so that it stays the same place while peers edit around it.
+Three things can anchor it: one unit of content by its Yjs ID (one
+UTF-16 code unit of a text, one element of an array, one child of an
+XML node), a nested type by the ID of the item holding it (the `ref`
+the tree encoding carries), or a root type by name. An association
+says which side of the gap it sticks to: `After` (yjs `assoc >= 0`)
+sticks to the unit after the gap, so content inserted exactly there
+lands before the position and moves it; `Before` (`assoc < 0`) sticks
+to the unit before, so such content lands after it and leaves it.
+
+The binary and JSON forms yjs defines for a position are the
+binding's, in pure Go, as the awareness protocol is: they are a few
+lines of lib0, they belong to yjs, and a second implementation in the
+module would be one more thing to hold to the same bytes. Only an
+anchor's scalars cross the boundary, through two exports.
+
+### `position_at`
+
+`position_at(doc, target_ptr, target_len, index, assoc)` computes the
+anchor of a position at `index` in a sequence, as yjs's
+`createRelativePositionFromTypeIndex(type, index, assoc)` computes it.
+`target` is the batch encoding's `target`: `0x00 root_kind:u8, string
+name` for a named root or `0x01 varuint client, varuint clock` for a
+nested type by ref. `index` counts UTF-16 code units in a text,
+elements in an array, children in an XML element or fragment.
+
+```text
+anchor   := 0x00 varuint client, varuint clock    anchored to the unit with that ID
+          | 0x01                                  anchored to the type itself
+```
+
+- The walk is yjs's: deleted units and format markers are skipped,
+  and the unit at the index supplies the anchor as `(client, clock +
+  offset into its block)`. `Before` names the unit before the gap, so
+  at index 0 it anchors to the type. `After` at the end of the
+  sequence, and any position in an empty sequence, anchors to the
+  type.
+- A type anchor carries no ID: the caller named the type as the
+  target and fills in the ref or the name itself.
+- A root the document has never seen is empty and is **not created**
+  by asking; its only position is at 0, anchored to the type. A root
+  that arrived from peers' updates and has no kind of its own yet is
+  read under the kind the target names, as `export` reads it.
+- `INVALID_ARGUMENT` for a target that does not parse, a map (which
+  has no order for a position to hold), a root of another kind than
+  the target names, or a type that is not a sequence. `STALE_REF` for
+  a nested target the document does not hold or that is deleted.
+  `OUT_OF_RANGE` for an index past the end - yjs would anchor it to
+  the type or the last unit, and this binding refuses an index past
+  the end everywhere - or, in a text, between the two units of a
+  surrogate pair.
+
+### `position_resolve`
+
+`position_resolve(doc, scope, client, clock, name_ptr, name_len,
+assoc)` maps an anchor back onto the document as it is now, as yjs's
+`createAbsolutePositionFromRelativePosition(rpos, doc, false)` does.
+`scope` is `0` for an item anchor and `2` for a nested-type anchor,
+both read from `client` and `clock`; `1` for a root anchor, read from
+`name`. The type hint yjs's JSON form carries beside an item anchor is
+not passed: resolution never reads it, the type being the item's
+parent.
+
+```text
+resolved := kind:u8, type, varuint index, deleted:u8
+type     := 0x00 string name                      a root type
+           | 0x01 varuint client, varuint clock    a nested type, by the ref the tree encoding carries
+```
+
+- `kind` is the tree encoding's tag for the type's kind: `ARRAY`,
+  `TEXT`, `XML_ELEM`, `XML_TEXT`, `XML_FRAG`, or `UNDEFINED` for a
+  root the document has never seen or has learned only from peers'
+  updates without anything written through it. `MAP` is in the tag
+  set but never answered, since a position into a map is refused.
+- `index` is in the type's units. For an item anchor it is the live
+  content to the left of the anchored unit, plus the unit's own place
+  when it is live - one more for `Before`, which names the gap after
+  it. For a type anchor it is the type's length for `After` and 0 for
+  `Before`.
+- `deleted` is `1` when the anchored unit has been deleted. yjs then
+  counts it as zero width and the position collapses to where the unit
+  was, under either association; it does not become invalid, and the
+  flag is how a caller learns that the place it named no longer holds
+  the content it named. `0` for a type anchor.
+- A root the document does not hold answers `UNDEFINED`, its name and
+  index 0, and is not created: yjs's `doc.get(tname)` creates an
+  untyped root and answers 0, and this is that answer without the side
+  effect.
+- `UNSEEN` when the document's state for the anchor's client is at or
+  below its clock: the document has not received that item, and the
+  response is to sync and try again. `STALE_REF` when the item has
+  been garbage-collected, when a nested-type anchor names an item that
+  holds no type, or when the type the anchor lies in is deleted - yjs
+  answers an offset into the deleted type there, and this binding
+  reports a deleted type as gone everywhere. `INVALID_ARGUMENT` for an
+  unknown scope, a name that is not UTF-8, a client ID outside the
+  53-bit range, or a position into a map. `OUT_OF_RANGE` when the
+  offset in a text falls between the two units of a surrogate pair,
+  which only a position anchored inside a pair by a producer without
+  this binding's check can produce; a peer's own split of a pair
+  leaves two lone one-unit surrogates that an offset sits between
+  legitimately.
+- Undone deletions are not followed. yjs's resolver follows
+  `item.redone` unless told not to; `redone` is set only by an
+  `UndoManager` on the document that performed the redo and never
+  travels on the wire, so on the module's document there is nothing to
+  follow and the result is yjs's with `followUndoneDeletions = false`.
+
+Both are buffer-returning exports: 0 on failure, the code in
+`last_error_code`, the message in `last_error`; `last_error_index` is
+-1.
+
 ## Versioning
 
 `abi_version()` names the export set and the encodings together. It is
@@ -510,6 +629,6 @@ module at the cost of a second pinned tool; the Cargo profile already
 brings the module to a little over 400 KB.
 
 The crate's own tests (`rust/src/tests.rs`) run natively against yrs
-with `cargo test` in the same image; they check the encodings and the
-write path. Wire compatibility with the reference yjs is proven by the
+with `cargo test` in the same image; they check the encodings, the
+write path and the position exports. Wire compatibility with the reference yjs is proven by the
 Go conformance suite against the built module.

@@ -74,17 +74,7 @@ impl Sequence {
     /// children of an XML element or fragment.
     pub fn of<T: ReadTxn>(txn: &T, branch: BranchPtr) -> Sequence {
         match branch.type_ref() {
-            TypeRef::Text | TypeRef::XmlText => {
-                let mut seq = Sequence::default();
-                for diff in TextRef::from(branch).diff(txn, YChange::identity) {
-                    match &diff.insert {
-                        Out::Any(Any::String(s)) => seq.units.extend(units_of(s)),
-                        other => seq.units.push(holding(other)),
-                    }
-                }
-
-                seq
-            }
+            TypeRef::Text | TypeRef::XmlText => Sequence::of_text(txn, branch),
             TypeRef::Array => Sequence {
                 units: ArrayRef::from(branch)
                     .iter(txn)
@@ -100,13 +90,30 @@ impl Sequence {
         }
     }
 
+    /// The UTF-16 units of a branch read as a text, whatever kind yrs
+    /// records for it: a root learned from peers' updates and never
+    /// written through carries no kind, and is read under the kind the
+    /// caller asks for.
+    pub fn of_text<T: ReadTxn>(txn: &T, branch: BranchPtr) -> Sequence {
+        let mut seq = Sequence::default();
+        for diff in TextRef::from(branch).diff(txn, YChange::identity) {
+            match &diff.insert {
+                Out::Any(Any::String(s)) => seq.units.extend(units_of(s)),
+                other => seq.units.push(holding(other)),
+            }
+        }
+
+        seq
+    }
+
     pub fn len(&self) -> u64 {
         self.units.len() as u64
     }
 
-    /// Whether `index` is a position an op may address: at most the
-    /// length, and not between the two halves of one character.
-    fn boundary(&self, index: usize) -> bool {
+    /// Whether `index` is a position an op may address, or a position
+    /// may resolve to: at most the length, and not between the two
+    /// halves of one character.
+    pub fn boundary(&self, index: usize) -> bool {
         index == 0 || index > self.units.len() || !self.units[index - 1].high
     }
 

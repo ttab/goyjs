@@ -39,6 +39,11 @@ pub const STALE_REF: i32 = 6;
 /// text index falls between the two UTF-16 units of a surrogate pair.
 /// The caller's own arithmetic is wrong, or its view is stale.
 pub const OUT_OF_RANGE: i32 = 7;
+/// A position names an item `(client, clock)` at or beyond the
+/// document's state for that client: the document has not received it.
+/// The response is to sync and resolve again; distinct from
+/// `STALE_REF`, which says the item was there and is gone.
+pub const UNSEEN: i32 = 8;
 
 /// The index `last_error_index` reports when a failure is not
 /// attributable to one op of a batch.

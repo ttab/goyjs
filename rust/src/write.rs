@@ -177,10 +177,25 @@ pub fn decode(buf: &[u8]) -> Result<Vec<Op>, Failure> {
     Ok(ops)
 }
 
-fn decode_op(dec: &mut Decoder) -> Result<Op, Failure> {
-    let kind = dec.u8()?;
+/// Decodes a target standing alone in a buffer, which is how
+/// `position_at` takes the sequence it anchors into. Trailing bytes
+/// are `INVALID_ARGUMENT`, as they are after a batch.
+pub fn decode_target_alone(buf: &[u8]) -> Result<Target, Failure> {
+    let mut dec = Decoder::new(buf);
+    let target = decode_target(&mut dec)?;
 
-    let target = match dec.u8()? {
+    if dec.remaining() != 0 {
+        return Err(fail(
+            INVALID_ARGUMENT,
+            format!("target has {} trailing bytes", dec.remaining()),
+        ));
+    }
+
+    Ok(target)
+}
+
+fn decode_target(dec: &mut Decoder) -> Result<Target, Failure> {
+    match dec.u8()? {
         TARGET_ROOT => {
             let root_kind = dec.u8()?;
             if root_kind > ROOT_XML_FRAGMENT {
@@ -190,22 +205,25 @@ fn decode_op(dec: &mut Decoder) -> Result<Op, Failure> {
                 ));
             }
 
-            Target::Root {
+            Ok(Target::Root {
                 kind: root_kind,
                 name: dec.str()?.to_owned(),
-            }
+            })
         }
-        TARGET_REF => Target::Ref {
+        TARGET_REF => Ok(Target::Ref {
             client: dec.varuint()?,
             clock: dec.u32("ref clock")?,
-        },
-        other => {
-            return Err(fail(
-                INVALID_ARGUMENT,
-                format!("unknown target kind {other}"),
-            ))
-        }
-    };
+        }),
+        other => Err(fail(
+            INVALID_ARGUMENT,
+            format!("unknown target kind {other}"),
+        )),
+    }
+}
+
+fn decode_op(dec: &mut Decoder) -> Result<Op, Failure> {
+    let kind = dec.u8()?;
+    let target = decode_target(dec)?;
 
     let action = match kind {
         MAP_SET => Action::MapSet {

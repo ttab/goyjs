@@ -23,7 +23,7 @@ import (
 var yrsWasm []byte
 
 // abiVersion is the abi_version() this binding is written against.
-const abiVersion = 2
+const abiVersion = 3
 
 // ABI status codes, as docs/abi.md §"Errors" lists them.
 const (
@@ -35,6 +35,7 @@ const (
 	codeOutOfMemory     = 5
 	codeStaleRef        = 6
 	codeOutOfRange      = 7
+	codeUnseen          = 8
 )
 
 // Root kind argument to export: the four kinds yrs can name.
@@ -119,6 +120,8 @@ func codeName(code int) string {
 		return "STALE_REF"
 	case codeOutOfRange:
 		return "OUT_OF_RANGE"
+	case codeUnseen:
+		return "UNSEEN"
 	default:
 		return fmt.Sprintf("code %d", code)
 	}
@@ -141,6 +144,7 @@ var exportNames = []string{
 	"apply_v1", "apply_v2",
 	"state_vector", "encode_state_v1", "encode_state_v2", "diff_v1", "diff_v2",
 	"export", "export_ref", "write_batch",
+	"position_at", "position_resolve",
 	"last_error_code", "last_error", "last_error_index",
 }
 
