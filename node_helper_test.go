@@ -170,9 +170,23 @@ func (h *nodeHelper) call(t *testing.T, cmd string, args map[string]any) map[str
 func (h *nodeHelper) newDoc(t *testing.T, clientID uint64) int {
 	t.Helper()
 
+	return h.newDocWithGC(t, clientID, true)
+}
+
+// newDocWithGC creates a document with yjs's garbage collection on or
+// off. With it off, deleted content stays in the store as items
+// instead of becoming GC structs, which is what decides whether a
+// position anchored in deleted content still names anything.
+func (h *nodeHelper) newDocWithGC(t *testing.T, clientID uint64, gc bool) int {
+	t.Helper()
+
 	args := map[string]any{}
 	if clientID != 0 {
 		args["clientId"] = clientID
+	}
+
+	if !gc {
+		args["gc"] = false
 	}
 
 	r := h.call(t, "newDoc", args)
@@ -653,4 +667,161 @@ func (h *nodeHelper) xmlFragmentWrite(t *testing.T, docID int, at fragmentAt, op
 	}
 
 	h.call(t, "xmlFragmentWrite", msg)
+}
+
+// --- Positions ---
+
+// positionAt names the shared type a position command addresses: the
+// Y.Text or Y.XmlText under root.key, the root named root read as
+// kind ("text", "array" or "xmlfragment", defaulting to text when
+// empty), or the Y.XmlText embedded at delta op block of either when
+// block is non-negative.
+type positionAt struct {
+	root, key, kind string
+	block           int
+}
+
+func (at positionAt) args() map[string]any {
+	msg := map[string]any{"root": at.root, "key": at.key}
+	if at.kind != "" {
+		msg["kind"] = at.kind
+	}
+
+	if at.block >= 0 {
+		msg["block"] = at.block
+	}
+
+	return msg
+}
+
+// yjsPosition is a position in the two forms yjs encodes it in - the
+// bytes of encodeRelativePosition and the exact JSON.stringify of
+// relativePositionToJSON - plus the JSON.stringify of the
+// RelativePosition itself, which is the spelling that reaches the
+// wire when an application carries a position in its awareness state.
+type yjsPosition struct {
+	binary   []byte
+	json     string
+	instance string
+}
+
+// posForm is one of those two forms on its way to the helper, which
+// reads whichever field is set.
+type posForm struct {
+	field string
+	value string
+}
+
+func binaryForm(b []byte) posForm {
+	return posForm{"binary", base64.StdEncoding.EncodeToString(b)}
+}
+
+func jsonForm(b []byte) posForm {
+	return posForm{"json", string(b)}
+}
+
+func (f posForm) args() map[string]any {
+	return map[string]any{f.field: f.value}
+}
+
+// yjsResolved is what yjs makes of a position against a document:
+// createAbsolutePositionFromRelativePosition's answer, with the type
+// it landed in named.
+type yjsResolved struct {
+	// found is false when yjs answered null, which is its single
+	// answer for content the document has not received and for an
+	// anchor whose struct has been garbage-collected.
+	found bool
+	// index is the offset, in the units of the type: UTF-16 code
+	// units for a text, elements for an array, children for an XML
+	// node.
+	index int
+	assoc int
+	// root is the key the type is stored under in doc.share, empty
+	// for a nested type.
+	root string
+	// deletedType reports that the position resolved into a type that
+	// has itself been deleted, which yjs answers as offset 0 in it.
+	deletedType bool
+	// length is the type's own length, absent for a type that has
+	// none; sameAsTarget reports that the type yjs landed in is the
+	// one the command addressed, and is false when it addressed none.
+	length       int
+	sameAsTarget bool
+}
+
+func (h *nodeHelper) positionCreate(t *testing.T, docID int, at positionAt, index int, assoc Assoc) yjsPosition {
+	t.Helper()
+
+	msg := at.args()
+	msg["docId"] = docID
+	msg["index"] = index
+	msg["assoc"] = int(assoc)
+
+	return decodePositionForms(t, h.call(t, "positionCreate", msg))
+}
+
+// positionConvert returns both forms of a position yjs read from the
+// form given, which is how a form produced in Go is held to yjs's
+// reading of it.
+func (h *nodeHelper) positionConvert(t *testing.T, f posForm) yjsPosition {
+	t.Helper()
+
+	return decodePositionForms(t, h.call(t, "positionConvert", f.args()))
+}
+
+func decodePositionForms(t *testing.T, r map[string]any) yjsPosition {
+	t.Helper()
+
+	s, _ := r["binary"].(string)
+
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatalf("decode position bytes: %v", err)
+	}
+
+	js, _ := r["json"].(string)
+	instance, _ := r["instance"].(string)
+
+	return yjsPosition{binary: b, json: js, instance: instance}
+}
+
+// positionResolve resolves a position against the helper's document.
+// at names the type the answer is compared against for sameAsTarget
+// and may be the zero positionAt with a negative block, which asks
+// for no comparison.
+func (h *nodeHelper) positionResolve(t *testing.T, docID int, at positionAt, f posForm) yjsResolved {
+	t.Helper()
+
+	msg := map[string]any{"docId": docID}
+	if at.root != "" {
+		msg = at.args()
+		msg["docId"] = docID
+	}
+
+	for k, v := range f.args() {
+		msg[k] = v
+	}
+
+	r := h.call(t, "positionResolve", msg)
+	if found, _ := r["found"].(bool); !found {
+		return yjsResolved{}
+	}
+
+	index, _ := r["index"].(float64)
+	assoc, _ := r["assoc"].(float64)
+	length, _ := r["length"].(float64)
+	root, _ := r["root"].(string)
+	deleted, _ := r["deletedType"].(bool)
+	same, _ := r["sameAsTarget"].(bool)
+
+	return yjsResolved{
+		found:        true,
+		index:        int(index),
+		assoc:        int(assoc),
+		root:         root,
+		deletedType:  deleted,
+		length:       int(length),
+		sameAsTarget: same,
+	}
 }

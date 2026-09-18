@@ -71,7 +71,10 @@ const handlers = {
   },
 
   newDoc(msg) {
-    const doc = new Y.Doc()
+    // gc: false keeps deleted content as items rather than replacing
+    // it with GC structs, which is what decides whether a position
+    // into deleted content still names something.
+    const doc = new Y.Doc({ gc: msg.gc !== false })
     if (typeof msg.clientId === 'number') {
       doc.clientID = msg.clientId
     }
@@ -403,6 +406,57 @@ const handlers = {
     return {}
   },
 
+  // --- Relative positions -------------------------------------------------
+  //
+  // A position command names its shared type the way the text
+  // commands do: the Y.Text or Y.XmlText under root.key, the root
+  // named root - read as a Y.Text, a Y.Array or a Y.XmlFragment per
+  // msg.kind - or the Y.XmlText embedded at delta op msg.block of
+  // either. The two forms yjs defines for a position travel as base64
+  // for the binary one and as the exact JSON.stringify output for the
+  // JSON one, so the Go side compares bytes and strings rather than
+  // re-parsed values.
+
+  // createRelativePositionFromTypeIndex at an index, in both forms.
+  positionCreate(msg) {
+    const rp = Y.createRelativePositionFromTypeIndex(
+      positionTypeAt(msg),
+      msg.index | 0,
+      msg.assoc | 0,
+    )
+    return positionForms(rp)
+  },
+
+  // Both forms of a position read from either form: what yjs makes of
+  // what the Go side produced.
+  positionConvert(msg) {
+    return positionForms(readPosition(msg))
+  },
+
+  // createAbsolutePositionFromRelativePosition against the document,
+  // with followUndoneDeletions off: nothing here undoes anything, and
+  // that is the mode a position shared between peers is resolved in.
+  // The answer names the type it landed in - the root's key, whether
+  // the type is deleted, and whether it is the type the command
+  // addressed - so the Go side can hold the type it resolved into to
+  // yjs's and not only the offset.
+  positionResolve(msg) {
+    const d = getDoc(msg.docId)
+    const abs = Y.createAbsolutePositionFromRelativePosition(readPosition(msg), d, false)
+    if (abs === null) return { found: false }
+    const type = abs.type
+    const out = {
+      found: true,
+      index: abs.index,
+      assoc: abs.assoc,
+      root: type._item === null ? Y.findRootTypeKey(type) : null,
+      deletedType: type._item !== null && type._item.deleted,
+    }
+    if (typeof type.length === 'number') out.length = type.length
+    if (msg.root !== undefined) out.sameAsTarget = type === positionTypeAt(msg)
+    return out
+  },
+
   // --- Awareness protocol -------------------------------------------------
 
   awarenessNew(msg) {
@@ -538,6 +592,49 @@ function embeddedBlock(text, block) {
 function embedOf(value) {
   if (value && value.xmltext) return [new Y.XmlText(), value.xmltext]
   return [value.embed, null]
+}
+
+// The shared type a position command addresses: the Y.Text or
+// Y.XmlText under root.key, the root named root read as the kind the
+// command asks for, and then the Y.XmlText embedded at delta op block
+// of it when block is given.
+function positionTypeAt(msg) {
+  const d = getDoc(msg.docId)
+  let type
+  if (msg.key === undefined || msg.key === '') {
+    switch (msg.kind || 'text') {
+      case 'text': type = d.getText(msg.root); break
+      case 'array': type = d.getArray(msg.root); break
+      case 'xmlfragment': type = d.getXmlFragment(msg.root); break
+      default: throw new Error(`unknown position type kind ${msg.kind}`)
+    }
+  } else {
+    type = d.getMap(msg.root).get(msg.key)
+  }
+  if (!(type instanceof Y.AbstractType)) throw new Error(`${msg.root}.${msg.key} is not a shared type`)
+  if (typeof msg.block === 'number') type = embeddedBlock(type, msg.block)
+  return type
+}
+
+// A position in the two forms yjs encodes it in, plus the
+// JSON.stringify of the RelativePosition itself - the spelling that
+// reaches the wire when an application puts a position in its
+// awareness state, where the absent anchors are null rather than
+// missing.
+function positionForms(rp) {
+  return {
+    binary: encodeBase64(Y.encodeRelativePosition(rp)),
+    json: JSON.stringify(Y.relativePositionToJSON(rp)),
+    instance: JSON.stringify(rp),
+  }
+}
+
+// The position a command carries, in whichever of the two forms it
+// was sent in.
+function readPosition(msg) {
+  if (typeof msg.binary === 'string') return Y.decodeRelativePosition(decodeBase64(msg.binary))
+  if (typeof msg.json === 'string') return Y.createRelativePositionFromJSON(JSON.parse(msg.json))
+  throw new Error('a position command carries neither binary nor json')
 }
 
 function buildXmlText(text, spec) {

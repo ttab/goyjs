@@ -174,6 +174,28 @@ a surrogate pair while the write at the boundary after it lands where
 yjs puts it. `awareness_test.go` runs the same way against
 `y-protocols/awareness`.
 
+`position_conformance_test.go` does the same for positions, in both
+directions and in both encodings. A position created in Go is the one
+yjs creates for the same type, index and association - byte for byte
+as `encodeRelativePosition` writes it, character for character as
+`relativePositionToJSON` stringifies it - and each side resolves the
+other's to the same offset in the same type, including the spelling
+with null anchors that `JSON.stringify` of a `RelativePosition`
+produces, which is what an awareness state carries. Both encodings
+survive the crossing unchanged in either direction. Positions held
+while yjs types at a pinned gap, inside the emoji block and while Go
+types concurrently land on the same offsets on both sides once the
+documents converge, with the association deciding the boundary, and a
+range held over a phrase still names it. A position whose unit was
+deleted under it collapses to where the unit was by the same
+arithmetic on both sides; one naming content the document has not yet
+received is refused by both; one into a deleted block is refused by
+both, and yjs's answer with its garbage collection off - offset 0 in a
+type the document no longer holds - is pinned as the one answer this
+package does not take from yjs. Indices are counted through a flag
+emoji: a position never resolves inside a surrogate pair, and the one
+yjs will make there is refused rather than placed.
+
 `golden_test.go` is the one test that needs no node: it replays the
 yjs-authored updates in `testdata/golden/utf16-offsets.json`, whose
 content is rich text with multi-byte characters and a surrogate pair,
@@ -381,8 +403,11 @@ apart:
 - **`ErrStaleNode`** - the type the position points into is deleted,
   or its content has been garbage-collected with it. A deleted block
   is a normal outcome of concurrent editing; re-read the parent and
-  decide again. yjs answers an offset into the deleted type here; this
-  package reports a deleted type as gone everywhere.
+  decide again. yjs refuses this too once it has collected the deleted
+  block's content, which its default garbage collection does; with
+  collection off it answers an offset into a type the document no
+  longer holds, and this package reports a deleted type as gone either
+  way.
 - **`ErrOutOfRange`** - the offset falls inside a surrogate pair, which
   only a position created there by a producer without this package's
   check can produce.

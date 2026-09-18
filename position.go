@@ -739,9 +739,11 @@ func (r Resolved) sameType(o Resolved) bool {
 //   - ErrStaleNode: the type the position points into is deleted, or
 //     the content it names has been garbage-collected with its parent.
 //     A deleted block is a normal outcome of concurrent editing; the
-//     response is to re-read the parent and decide again. yjs answers
-//     an offset into the deleted type here, and this package reports a
-//     deleted type as gone everywhere.
+//     response is to re-read the parent and decide again. yjs refuses
+//     this too once it has collected the deleted type's content, which
+//     its default garbage collection does; with collection off it
+//     answers an offset into a type the document no longer holds, and
+//     this package reports a deleted type as gone either way.
 //   - ErrOutOfRange: the offset in a text falls inside a surrogate
 //     pair, which only a position created inside one by a producer
 //     without this package's check can produce.

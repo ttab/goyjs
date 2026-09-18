@@ -584,8 +584,10 @@ type     := 0x00 string name                      a root type
   response is to sync and try again. `STALE_REF` when the item has
   been garbage-collected, when a nested-type anchor names an item that
   holds no type, or when the type the anchor lies in is deleted - yjs
-  answers an offset into the deleted type there, and this binding
-  reports a deleted type as gone everywhere. `INVALID_ARGUMENT` for an
+  answers `null` there once it has collected the deleted type's
+  content, which is what its default garbage collection does, and an
+  offset into the deleted type when collection is off; this binding
+  reports a deleted type as gone either way. `INVALID_ARGUMENT` for an
   unknown scope, a name that is not UTF-8, a client ID outside the
   53-bit range, or a position into a map. `OUT_OF_RANGE` when the
   offset in a text falls between the two units of a surrogate pair,
