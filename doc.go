@@ -49,11 +49,19 @@ type Doc struct {
 	reading atomic.Pointer[ReadTxn]
 
 	// closeMu guards Close so it runs once and waits for any in-flight
-	// call before dropping the instance.
+	// call before dropping the instance. closed is set under it and is
+	// atomic so ClientID can refuse a closed Doc without taking any
+	// mutex.
 	closeMu sync.Mutex
-	closed  bool
+	closed  atomic.Bool
 	inst    *instance
 	cleanup runtime.Cleanup
+
+	// clientID is read from the module once, when the document is
+	// created, so ClientID needs no call into the instance and no
+	// mutex: it is the one Doc method safe to call from inside a
+	// ReadTxn or a WriteTxn.
+	clientID uint64
 }
 
 // New creates a Y.Doc with a yrs-assigned client ID.
@@ -86,7 +94,15 @@ func newDoc(clientID uint64) *Doc {
 		panic(fmt.Sprintf("goyjs: create document: %v", err))
 	}
 
-	d := &Doc{inst: inst}
+	// A fixed property of the document, read once so ClientID never
+	// has to take the mutex.
+	id, err := inst.call("doc_client_id", inst.docClientID, uint64(inst.handle))
+	if err != nil {
+		inst.close()
+		panic(fmt.Sprintf("goyjs: create document: %v", err))
+	}
+
+	d := &Doc{inst: inst, clientID: id}
 
 	// The cleanup closes the module directly: it must not reach the
 	// Doc, or the Doc would never become unreachable.
@@ -104,11 +120,11 @@ func (d *Doc) Close() {
 	d.closeMu.Lock()
 	defer d.closeMu.Unlock()
 
-	if d.closed {
+	if d.closed.Load() {
 		return
 	}
 
-	d.closed = true
+	d.closed.Store(true)
 	d.cleanup.Stop()
 
 	// Serialise against any in-flight call or open transaction.
@@ -119,19 +135,18 @@ func (d *Doc) Close() {
 	d.inst = nil
 }
 
-// ClientID returns the document's client ID.
+// ClientID returns the document's client ID. It is a fixed property of
+// the document, read from the module when the Doc was created, so the
+// call takes no mutex and makes no call into the instance: it is safe
+// from inside a ReadTxn or a WriteTxn, where every other Doc method
+// that is not a handle constructor would deadlock. Like every other
+// method it panics on a closed Doc.
 func (d *Doc) ClientID() uint64 {
-	d.txMu.Lock()
-	defer d.txMu.Unlock()
-
-	in := d.live()
-
-	id, err := in.call("doc_client_id", in.docClientID, uint64(in.handle))
-	if err != nil {
-		panic(err)
+	if d.closed.Load() {
+		panic("goyjs: use of a closed Doc")
 	}
 
-	return id
+	return d.clientID
 }
 
 // live returns the instance for a call made under txMu, panicking if

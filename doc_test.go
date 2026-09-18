@@ -3,6 +3,7 @@ package goyjs
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 // TestRoundTripEmpty verifies that a fresh Doc can encode and re-decode
@@ -49,12 +50,33 @@ func TestApplyEmptyUpdateRejected(t *testing.T) {
 	}
 }
 
-// TestClientID verifies that the explicit-ID constructor round-trips.
+// TestClientID verifies that the explicit-ID constructor round-trips,
+// and that ClientID answers from inside a write scope, since it takes
+// no mutex and reads nothing from the instance.
 func TestClientID(t *testing.T) {
 	d := NewWithClientID(424242)
 	defer d.Close()
 
 	if got := d.ClientID(); got != 424242 {
 		t.Fatalf("ClientID = %d, want 424242", got)
+	}
+
+	answered := make(chan uint64, 1)
+
+	go func() {
+		_ = d.Write(func(*WriteTxn) error {
+			answered <- d.ClientID()
+
+			return nil
+		})
+	}()
+
+	select {
+	case got := <-answered:
+		if got != 424242 {
+			t.Errorf("ClientID inside a scope = %d, want 424242", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ClientID inside a write scope did not return")
 	}
 }

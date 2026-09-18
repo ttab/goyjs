@@ -307,6 +307,12 @@ func (v Value) RichString() (string, bool) {
 // Nothing crosses to the module for a ReadTxn; each export opens and
 // commits its own yrs transaction. The type is the binding's mutex
 // scope and cache.
+//
+// While one is open, every Doc method other than the handle
+// constructors and ClientID takes the same mutex and deadlocks when
+// called from the goroutine holding the transaction; the list is in
+// the WriteTxn documentation and applies to both. Reads through the
+// transaction, and no-transaction reads such as Array.Len, are fine.
 type ReadTxn struct {
 	doc *Doc
 

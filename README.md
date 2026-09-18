@@ -379,8 +379,18 @@ map key to one winner, the loser's value is deleted with everything
 typed into it, and nothing on the wire prevents it. What the scope
 gives the caller afterwards is `ErrStaleNode` on the next write to the
 loser and `ok == false` on the next read, instead of silent
-acceptance. Opening a `ReadTxn` or a second `WriteTxn` from inside a
-scope deadlocks, as opening two `ReadTxn`s does.
+acceptance.
+
+Inside a scope - and inside a `ReadTxn`, which holds the same mutex -
+the `Doc` methods that are safe to call are the handle constructors
+(`Map`, `Array`, `Text`, `XMLFragment`), `ClientID`, and reads through
+the scope's own view. Everything else takes the mutex the scope holds
+and deadlocks: `NewReadTxn`, `NewWriteTxn` and `Write`, the single-op
+writes such as `MapSet`, `ApplyUpdateV1` and `ApplyUpdateV2`,
+`StateVectorV1`, the `EncodeState` and `EncodeDiff` methods, and
+`Close`. `ClientID` is read from the module once when the `Doc` is
+created, which is what makes `goyjs.NewAwareness(doc.ClientID())`
+callable anywhere.
 
 `Commit` returns a `*WriteError` for a refused batch, carrying the
 index of the op refused, the module's code and its message.

@@ -129,8 +129,16 @@ func (e *WriteError) Is(target error) bool {
 // is recording, from any goroutine; once Commit starts applying, such
 // a read queues on the mutex until the scope releases, so it never
 // enters the instance beside the batch and never sees it half
-// applied. Opening a ReadTxn or a second WriteTxn on the same Doc from
-// inside a scope deadlocks, as opening two ReadTxns does.
+// applied.
+//
+// Every other Doc method takes the mutex the scope holds and deadlocks
+// when called from inside it: NewReadTxn, NewWriteTxn and Write, the
+// single-op writes MapSet, MapSetString, MapDelete, ArrayPush and
+// ArrayPushString, ApplyUpdateV1 and ApplyUpdateV2, StateVectorV1,
+// EncodeStateV1, EncodeStateV2, EncodeDiffV1 and EncodeDiffV2, and
+// Close. What is safe inside a scope is the handle constructors - Map,
+// Array, Text, XMLFragment - which touch nothing, ClientID, which is
+// read once at construction, and reads through the scope's own view.
 //
 // The write methods report nothing when called; every failure is
 // reported by Commit. An op the binding refuses when it is recorded -
