@@ -74,6 +74,7 @@ docs/abi.md              the export set, the tree encoding, the error path
 internal/lib0/           lib0 varuint/varstring primitives, shared by the awareness
                          codec and the tree codec
 testdata/node/           the yjs + y-protocols conformance helper
+testdata/golden/         update bytes recorded across a module change
 ```
 
 The crate exports a couple of dozen functions, shaped for a Go caller:
@@ -126,8 +127,10 @@ make test
 (`testdata/node/helper.mjs`, node 20 or later) and drives it over
 newline-delimited JSON. Each test exchanges updates and state vectors
 between a real `yjs` Doc and a Go `Doc` and checks that content
-converges - maps, arrays, nested structures, v1 and v2 encoding, YText
-transport, concurrent edits, bulk updates. `rich_read_test.go` holds the rich read surface to
+converges - maps, arrays, nested structures, v1 and v2 encoding, the
+transport of a `Y.Text` whose copy is Swedish and whose indices come
+from yjs, concurrent edits, bulk updates. `rich_read_test.go` holds
+the rich read surface to
 yjs: the delta, attributes and UTF-16 length Go reports for a
 `Y.XmlText` of embedded blocks with attributes, marks and an inline
 node equal what `toDelta()`, `getAttributes()` and `length` report,
@@ -146,7 +149,27 @@ peer as one update it applies whole, a refused scope leaves the state
 vector and the diff untouched, a yjs-authored body rebuilt from its Go
 `Value` reads back in yjs as the original `toDelta()`, and each
 refusal answers with its error and changes nothing.
-`awareness_test.go` runs the same way against `y-protocols/awareness`.
+
+`rich_conformance_test.go` holds the two implementations to each other
+where an offset or a run boundary is easiest to get subtly wrong: the
+field shape an editor stores - a `Y.XmlText` of embedded `Y.XmlText`
+blocks carrying their properties as attributes - authored on either
+side and read on both, an agent's edit of one block converging with a
+yjs client's edit of another and landing the same way whichever order
+a third document receives them in, formatting over adjacent and
+overlapping runs against the delta each step states, indices yjs
+computed from its own document and Go then wrote at in Swedish copy
+with a flag emoji, a plain `Y.Text` nested and as a root, and rich
+values created at array indices. `awareness_test.go` runs the same way
+against `y-protocols/awareness`.
+
+`golden_test.go` is the one test that needs no node: it replays the
+yjs-authored updates in `testdata/golden/utf16-offsets.json`, whose
+content is rich text with multi-byte characters and a surrogate pair,
+and holds every state, diff and state vector the module derives from
+them to bytes recorded from an earlier build. It is how a change
+inside the module that was meant to leave the wire alone - the offset
+kind the store counts text in, say - is held to that.
 
 This suite is what proves the wasm build wire-compatible, so the
 reference it runs against is pinned: `make node-deps` installs the
@@ -156,7 +179,7 @@ to what the binding is held to, not an install-time resolution.
 
 Nothing else needs node. If `node_modules` is missing the helper-driven
 tests skip with a hint rather than fail, and `doc_test.go`,
-`wasm_test.go` and the lib0 tests run regardless; `make build`, `make
+`wasm_test.go`, `golden_test.go` and the lib0 tests run regardless; `make build`, `make
 vet` and `make lint` never touch it.
 
 ## API sketch

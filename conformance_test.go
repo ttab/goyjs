@@ -321,9 +321,12 @@ func TestV2EncodingInterop(t *testing.T) {
 }
 
 // TestTextOpsTransport verifies that YText updates flow through the Go
-// binding as opaque blobs without disturbing convergence. Y.Text is not
-// exposed on the Go-side walk (it's outside materialization scope) so
-// we only check that yjs at both ends converges.
+// binding without disturbing convergence: one yjs document's text
+// reaches another through a Go-mediated diff against its state vector,
+// and the Go document in the middle reads the text as yjs reads it.
+// The copy is Swedish with an emoji and every index comes from yjs, so
+// a text edit placed by code offsets lands here rather than in the
+// documents that carry it.
 func TestTextOpsTransport(t *testing.T) {
 	h := requireHelper(t)
 
@@ -333,9 +336,11 @@ func TestTextOpsTransport(t *testing.T) {
 	b := h.newDoc(t, 32)
 	defer h.destroyDoc(t, b)
 
-	h.textInsert(t, a, "body", 0, "Hello")
-	h.textInsert(t, a, "body", 5, " world")
-	h.textInsert(t, a, "body", 0, "[A] ")
+	at := textAt{"body", "", -1}
+
+	h.textInsert(t, a, "body", 0, "Räksmörgås")
+	h.textInsert(t, a, "body", h.xmlTextIndexOf(t, a, at, "gås").index, "🇸🇪 ")
+	h.textInsert(t, a, "body", h.xmlTextIndexOf(t, a, at, "Räk").index, "[A] ")
 
 	goDoc := New()
 	defer goDoc.Close()
@@ -352,6 +357,22 @@ func TestTextOpsTransport(t *testing.T) {
 	mirText := h.snapshotText(t, b, "body")
 	if srcText != mirText {
 		t.Errorf("text mismatch:\n  src: %q\n  mir: %q", srcText, mirText)
+	}
+
+	if srcText != "[A] Räksmör🇸🇪 gås" {
+		t.Errorf("text = %q, want the inserts at the yjs indices", srcText)
+	}
+
+	txn := goDoc.NewReadTxn()
+	defer txn.Commit()
+
+	body, ok := goDoc.Text("body").Value(txn)
+	if !ok {
+		t.Fatal("the mediating document has no body text")
+	}
+
+	if got, want := textJSON(body), h.textSnapshot(t, a, "body"); !jsonEqual(got, want) {
+		t.Errorf("the mediating document reads the text differently:\n  go:  %v\n  yjs: %v", got, want)
 	}
 }
 

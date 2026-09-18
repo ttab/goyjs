@@ -473,28 +473,31 @@ their path.
 
 **How the harness proves it.** Three checks, all in step 5:
 
-1. **Golden bytes across the version boundary.** Before the Rust
-   change, the current module is used to record fixtures: yjs updates
-   with fixed client IDs whose content includes `YText` with
-   multi-byte and surrogate-pair characters (Swedish text, `★`, a flag
-   emoji), and the module's `state_vector`, `encode_state_v1`,
-   `encode_state_v2`, `diff_v1` and `diff_v2` outputs for them,
-   including diffs against a partial state vector. The fixtures are
-   committed under `testdata/golden/` in the same commit as the change
-   and a test asserts the new module reproduces them. Updates are
-   compared byte for byte, which yrs's client ordering makes
-   deterministic (`write_blocks_from` sorts clients, `store.rs`); the
-   state vector is compared as a decoded set of (client, clock) pairs,
-   because yrs writes it in `HashMap` order.
+1. **Golden bytes across the version boundary.** The module built
+   before the Rust change records the fixtures: yjs updates with fixed
+   client IDs whose content includes `YText` with multi-byte and
+   surrogate-pair characters (Swedish text, `★`, a flag emoji), and
+   the module's `state_vector`, `encode_state_v1`, `encode_state_v2`,
+   `diff_v1` and `diff_v2` outputs for them, including diffs against a
+   partial state vector. The fixtures live in
+   `testdata/golden/utf16-offsets.json` and `golden_test.go` asserts
+   the current module reproduces them; the updates are regenerated
+   with `testdata/node/golden.mjs` and the derived bytes by recording
+   the test against the older module. Updates are compared byte for
+   byte, which yrs's client ordering makes deterministic
+   (`write_blocks_from` sorts clients, `store.rs`); the state vector is
+   compared as a decoded set of (client, clock) pairs, because yrs
+   writes it in `HashMap` order.
 2. **Placement against yjs.** A yjs document holds text with
    non-ASCII content; Go inserts, deletes and formats at UTF-16 indices
    an agent would compute from yjs's `toString()`; after sync, yjs's
    `toString()` and `toDelta()` show the edit exactly where a browser
    would have put it. The same with the indices computed from Go's own
    delta, in the other direction.
-3. **The existing suite, unchanged.** Every current conformance test
-   runs as it is; none of them names an offset, so a change in their
-   outcome would be the wire changing.
+3. **The existing suite.** Every current conformance test runs as it
+   is, save the `Y.Text` transport case, which now carries Swedish
+   copy and takes its indices from yjs; a change in any of their
+   outcomes would be the wire changing.
 
 ### D9 — ABI version 2
 

@@ -88,8 +88,8 @@ func valueJSON(v Value) any {
 	return fmt.Sprintf("<%s>", v.Kind())
 }
 
-// childrenJSON renders Children the way the helper's
-// snapshotXmlChildren renders a fragment's or element's children.
+// childrenJSON renders Children, or the items of an array, the way
+// the helper's snapshotRichItem renders them.
 func childrenJSON(children []Value) []any {
 	out := make([]any, 0, len(children))
 
@@ -97,6 +97,8 @@ func childrenJSON(children []Value) []any {
 		switch c.Kind() {
 		case KindXMLText:
 			out = append(out, map[string]any{"text": textJSON(c)})
+		case KindText:
+			out = append(out, map[string]any{"ytext": textJSON(c)})
 		case KindXMLElem:
 			s, _ := c.RichString()
 			out = append(out, map[string]any{"elem": map[string]any{
@@ -105,9 +107,11 @@ func childrenJSON(children []Value) []any {
 				"string":   s,
 				"children": childrenJSON(c.Children()),
 			}})
-		case KindUndefined, KindNull, KindBool, KindInt, KindFloat,
-			KindString, KindBytes, KindJSONArray, KindJSONMap,
-			KindArray, KindMap, KindText, KindXMLFrag, KindDoc, KindWeak:
+		case KindNull, KindBool, KindInt, KindFloat, KindString,
+			KindJSONArray, KindJSONMap:
+			out = append(out, valueJSON(c))
+		case KindUndefined, KindBytes, KindArray, KindMap, KindXMLFrag,
+			KindDoc, KindWeak:
 			out = append(out, fmt.Sprintf("<%s>", c.Kind()))
 		}
 	}

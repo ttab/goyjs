@@ -520,6 +520,71 @@ func (h *nodeHelper) xmlTextDelete(t *testing.T, docID int, root, key string, in
 	})
 }
 
+// textSet creates a plain Y.Text - not a Y.XmlText - under root.key
+// and fills it from the spec.
+func (h *nodeHelper) textSet(t *testing.T, docID int, root, key string, spec xmlTextSpec) {
+	t.Helper()
+	h.call(t, "textSet", map[string]any{
+		"docId": docID, "root": root, "key": key, "spec": spec,
+	})
+}
+
+// yjsIndex is what yjs answers about an offset: the index of a needle
+// in a text, the text's length and the needle's, every number counted
+// by yjs itself.
+type yjsIndex struct {
+	index        int
+	textLength   int
+	needleLength int
+}
+
+// xmlTextIndexOf asks yjs where a needle sits in the text at, so the
+// Go side can write at an index it did not compute.
+func (h *nodeHelper) xmlTextIndexOf(t *testing.T, docID int, at textAt, needle string) yjsIndex {
+	t.Helper()
+
+	msg := map[string]any{
+		"docId": docID, "root": at.root, "key": at.key, "needle": needle,
+	}
+	if at.block >= 0 {
+		msg["block"] = at.block
+	}
+
+	r := h.call(t, "xmlTextIndexOf", msg)
+
+	index, _ := r["index"].(float64)
+	textLength, _ := r["textLength"].(float64)
+	needleLength, _ := r["needleLength"].(float64)
+
+	if index < 0 {
+		t.Fatalf("yjs does not find %q in %s.%s", needle, at.root, at.key)
+	}
+
+	return yjsIndex{
+		index:        int(index),
+		textLength:   int(textLength),
+		needleLength: int(needleLength),
+	}
+}
+
+// arrayPushRich appends rich values to the root Y.Array from child
+// specs, each {"text": xmlTextSpec}, {"ytext": xmlTextSpec} or
+// {"elem": {"tag", "attrs", "children"}}.
+func (h *nodeHelper) arrayPushRich(t *testing.T, docID int, root string, children []any) {
+	t.Helper()
+	h.call(t, "arrayPushRich", map[string]any{
+		"docId": docID, "root": root, "children": children,
+	})
+}
+
+func (h *nodeHelper) arrayRichSnapshot(t *testing.T, docID int, root string) []any {
+	t.Helper()
+	r := h.call(t, "arrayRichSnapshot", map[string]any{"docId": docID, "root": root})
+	v, _ := r["value"].([]any)
+
+	return v
+}
+
 func (h *nodeHelper) textSnapshot(t *testing.T, docID int, root string) map[string]any {
 	t.Helper()
 	r := h.call(t, "textSnapshot", map[string]any{"docId": docID, "root": root})
@@ -543,8 +608,9 @@ func (h *nodeHelper) xmlFragmentSnapshot(t *testing.T, docID int, root string) [
 	return v
 }
 
-// textAt names a Y.XmlText for the helper's write commands: the one
-// under root.key, or the embedded Y.XmlText at delta op block of it
+// textAt names a text for the helper's commands: the Y.Text or
+// Y.XmlText under root.key, the root Y.Text named root when key is
+// empty, or the embedded Y.XmlText at delta op block of the former
 // when block is non-negative.
 type textAt struct {
 	root, key string

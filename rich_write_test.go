@@ -94,22 +94,7 @@ func syncToNode(t *testing.T, h *nodeHelper, d *Doc, nodeDoc int) {
 func expectBodiesAgree(t *testing.T, h *nodeHelper, d *Doc, native, peer int, step string) {
 	t.Helper()
 
-	syncToNode(t, h, d, peer)
-
-	want := h.xmlTextSnapshot(t, native, "document", "lede")
-	fromGo := h.xmlTextSnapshot(t, peer, "document", "lede")
-
-	if !jsonEqual(fromGo, want) {
-		t.Fatalf("%s: yjs sees Go's write differently from its own:\n  from go: %v\n  native:  %v", step, fromGo, want)
-	}
-
-	txn := d.NewReadTxn()
-	defer txn.Commit()
-
-	_, body := bodyNode(t, d, txn)
-	if got := textJSON(body); !jsonEqual(got, want) {
-		t.Fatalf("%s: Go reads its own write differently from yjs:\n  go:  %v\n  yjs: %v", step, got, want)
-	}
+	expectTextsAgree(t, h, d, native, peer, textAt{"document", "lede", -1}, step)
 }
 
 // TestGoRichWritesMatchYjs: each write op made in Go lands where and

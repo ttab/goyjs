@@ -204,8 +204,50 @@ const handlers = {
     return {}
   },
 
+  // Creates a Y.Text - not a Y.XmlText - under root.key and fills it
+  // from msg.spec, in one transaction. A Y.Text takes node attributes
+  // the way a Y.XmlText does, so the spec is the same one.
+  textSet(msg) {
+    const d = getDoc(msg.docId)
+    const root = d.getMap(msg.root)
+    const text = new Y.Text()
+    d.transact(() => {
+      root.set(msg.key, text)
+      buildXmlText(text, msg.spec)
+    })
+    return {}
+  },
+
   xmlTextSnapshot(msg) {
     return { value: snapshotXmlText(xmlTextAt(msg)) }
+  },
+
+  // The UTF-16 index of msg.needle in the text, computed by yjs from
+  // its own toDelta: a string op contributes String.length and an
+  // embed one unit, which is how yjs counts. The Go side takes the
+  // number back and uses it verbatim, so an offset unit the two
+  // implementations disagree about lands the edit in the wrong place.
+  // The needle must fall inside one op; index is -1 when it is not
+  // found. textLength is the text's own length and needleLength the
+  // needle's, both as yjs counts them.
+  xmlTextIndexOf(msg) {
+    let text = xmlTextAt(msg)
+    if (typeof msg.block === 'number') text = embeddedBlock(text, msg.block)
+    const needle = String(msg.needle)
+    let index = -1
+    let offset = 0
+    for (const op of text.toDelta()) {
+      if (typeof op.insert !== 'string') {
+        offset += 1
+        continue
+      }
+      if (index < 0) {
+        const at = op.insert.indexOf(needle)
+        if (at >= 0) index = offset + at
+      }
+      offset += op.insert.length
+    }
+    return { index, textLength: text.length, needleLength: needle.length }
   },
 
   xmlTextString(msg) {
@@ -244,6 +286,30 @@ const handlers = {
   xmlFragmentSnapshot(msg) {
     const d = getDoc(msg.docId)
     return { value: snapshotXmlChildren(d.getXmlFragment(msg.root)) }
+  },
+
+  // Pushes rich values onto the root Y.Array from child specs, in one
+  // transaction, so the Go side can read a rich value yjs created at
+  // an array index.
+  arrayPushRich(msg) {
+    const d = getDoc(msg.docId)
+    const arr = d.getArray(msg.root)
+    d.transact(() => {
+      for (const spec of msg.children || []) {
+        const made = makeXmlChild(spec)
+        arr.push([made.node])
+        made.fill()
+      }
+    })
+    return {}
+  },
+
+  // The root Y.Array in the shape snapshotXmlChildren uses, so an
+  // array of rich values compares the same way a fragment's children
+  // do.
+  arrayRichSnapshot(msg) {
+    const d = getDoc(msg.docId)
+    return { value: d.getArray(msg.root).toArray().map(snapshotRichItem) }
   },
 
   // Performs one native yjs write on the Y.XmlText under root.key - or
@@ -450,10 +516,14 @@ function materialize(v) {
   return v
 }
 
+// The text a command addresses: the Y.Text or Y.XmlText under
+// root.key, or the root Y.Text named root when no key is given. A
+// Y.XmlText is a Y.Text, and every text command here works on both.
 function xmlTextAt(msg) {
   const d = getDoc(msg.docId)
+  if (msg.key === undefined || msg.key === '') return d.getText(msg.root)
   const text = d.getMap(msg.root).get(msg.key)
-  if (!(text instanceof Y.XmlText)) throw new Error(`${msg.root}.${msg.key} is not a Y.XmlText`)
+  if (!(text instanceof Y.Text)) throw new Error(`${msg.root}.${msg.key} is not a Y.Text or Y.XmlText`)
   return text
 }
 
@@ -502,13 +572,18 @@ function snapshotXmlText(text) {
   return { attrs: text.getAttributes(), length: text.length, delta }
 }
 
-// A child of a fragment or element from its spec - {text: xmltext spec}
-// or {elem: {tag, attrs, children}} - as the node to insert and the
-// fill to run once it is integrated.
+// A child of a fragment, element or array from its spec - {text:
+// xmltext spec}, {ytext: the same spec for a plain Y.Text} or {elem:
+// {tag, attrs, children}} - as the node to insert and the fill to run
+// once it is integrated.
 function makeXmlChild(spec) {
   if (spec.text) {
     const t = new Y.XmlText()
     return { node: t, fill: () => buildXmlText(t, spec.text) }
+  }
+  if (spec.ytext) {
+    const t = new Y.Text()
+    return { node: t, fill: () => buildXmlText(t, spec.ytext) }
   }
   const e = new Y.XmlElement(spec.elem.tag)
   return {
@@ -533,17 +608,26 @@ function buildXmlChildren(parent, specs) {
 // separately, because yjs and yrs agree on it only when the text holds
 // no embedded nodes.
 function snapshotXmlChildren(parent) {
-  return parent.toArray().map(child => {
-    if (child instanceof Y.XmlText) return { text: snapshotXmlText(child) }
+  return parent.toArray().map(snapshotRichItem)
+}
+
+// One rich value in the shape the Go side mirrors: a Y.XmlText as
+// {text}, a plain Y.Text as {ytext}, a Y.XmlElement as {elem} with
+// its rendering, anything else through the plain snapshot.
+function snapshotRichItem(v) {
+  if (v instanceof Y.XmlText) return { text: snapshotXmlText(v) }
+  if (v instanceof Y.Text) return { ytext: snapshotXmlText(v) }
+  if (v instanceof Y.XmlElement) {
     return {
       elem: {
-        tag: child.nodeName,
-        attrs: child.getAttributes(),
-        string: child.toString(),
-        children: snapshotXmlChildren(child),
+        tag: v.nodeName,
+        attrs: v.getAttributes(),
+        string: v.toString(),
+        children: snapshotXmlChildren(v),
       },
     }
-  })
+  }
+  return snapshot(v)
 }
 
 const rl = readline.createInterface({ input: process.stdin })
