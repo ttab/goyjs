@@ -372,16 +372,34 @@ func (t *ReadTxn) Commit() {
 
 // close ends the transaction and releases txMu, whoever owns it.
 func (t *ReadTxn) close() {
+	if !t.detach() {
+		return
+	}
+
+	t.doc.txMu.Unlock()
+}
+
+// detach ends the view without releasing txMu, and reports whether it
+// was open. No later read reaches the instance through it: a
+// no-transaction reader that finds it in d.reading sees it closed and
+// falls back to taking txMu, which its owner still holds. The cache
+// lock is held for the body, so a reader already inside tryRoot - and
+// therefore inside the instance - has left before detach returns.
+// A WriteTxn detaches its view before its Commit calls into the
+// module, which is what keeps such a reader out of the instance while
+// the batch is being applied.
+func (t *ReadTxn) detach() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if !t.open {
-		return
+		return false
 	}
 
 	t.open = false
 	t.doc.reading.Store(nil)
-	t.doc.txMu.Unlock()
+
+	return true
 }
 
 // root returns the exported tree of a named root, from the cache or

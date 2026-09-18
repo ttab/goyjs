@@ -121,8 +121,13 @@ func (e *WriteError) Is(target error) bool {
 // Reads inside the scope go through ReadTxn, which returns the scope's
 // read view. They see the document as it was when the scope opened;
 // the scope's own writes become visible to the next transaction, not
-// to this one. Opening a ReadTxn or a second WriteTxn on the same Doc
-// from inside a scope deadlocks, as opening two ReadTxns does.
+// to this one. A read that takes no transaction - Array.Len, a Value
+// read with a nil ReadTxn - goes through the same view while the scope
+// is recording, from any goroutine; once Commit starts applying, such
+// a read queues on the mutex until the scope releases, so it never
+// enters the instance beside the batch and never sees it half
+// applied. Opening a ReadTxn or a second WriteTxn on the same Doc from
+// inside a scope deadlocks, as opening two ReadTxns does.
 //
 // The write methods report nothing when called; every failure is
 // reported by Commit. An op the binding refuses when it is recorded -
@@ -244,6 +249,16 @@ func (w *WriteTxn) Commit() error {
 		return nil
 	}
 
+	// The read view closes before the first call into the module. A
+	// no-transaction read on another goroutine - Array.Len, a Value
+	// read with a nil ReadTxn - reaches the instance through the view
+	// while it is open, under the view's own lock and nothing else;
+	// once it is closed such a read falls back to txMu, which the scope
+	// holds until release, so nothing enters the instance beside the
+	// batch. The view is documented as the pre-write document, and
+	// nothing reads through it after this point.
+	w.view.detach()
+
 	var batch lib0.Encoder
 
 	batch.WriteVarUint(uint64(w.n))
@@ -282,9 +297,12 @@ func (w *WriteTxn) Discard() {
 	w.release()
 }
 
+// release ends the scope: the view, if Commit has not already closed
+// it, and then the mutex.
 func (w *WriteTxn) release() {
 	w.done = true
-	w.view.close()
+	w.view.detach()
+	w.doc.txMu.Unlock()
 }
 
 // fail records the first error of the scope. Every later record is

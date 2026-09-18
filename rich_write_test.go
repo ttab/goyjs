@@ -1060,3 +1060,63 @@ func TestWriteEncodingMatchesSpec(t *testing.T) {
 		t.Errorf("batch encoding (%d ops):\n  got:  %x\n  want: %x", w.n, got, want)
 	}
 }
+
+// TestNoTransactionReadsQueueBehindCommit: a read that takes no
+// transaction on another goroutine - Array.Len here - during a scope's
+// Commit reaches the instance only after the scope releases, never
+// beside the batch being applied. The reader reads a root the scope
+// never touches, so every scope's view is a cache miss for it and the
+// read has to go to the instance; under -race this is the check that
+// the instance is entered by one goroutine at a time.
+func TestNoTransactionReadsQueueBehindCommit(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	if err := d.ArrayPushString("other", "seed"); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	stop := make(chan struct{})
+
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+
+			if n := d.Array("other").Len(); n != 1 {
+				t.Errorf("Len = %d, want the seed alone", n)
+
+				return
+			}
+		}
+	}()
+
+	const scopes = 500
+
+	for i := 0; i < scopes; i++ {
+		err := d.Write(func(w *WriteTxn) error {
+			d.Array("items").Push(w, String("x"))
+
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("scope %d: %v", i, err)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+
+	if got := d.Array("items").Len(); got != scopes {
+		t.Errorf("Len = %d, want %d", got, scopes)
+	}
+}

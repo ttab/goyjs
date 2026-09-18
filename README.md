@@ -343,8 +343,12 @@ next transaction, not from the scope that created it.
 `w.ReadTxn()` is the scope's read view. It shares the scope's hold on
 the mutex and caches like any `ReadTxn`, and it sees the document as
 it was when the scope opened; the scope's writes become visible to the
-next transaction, not this one. That is enough for the create-if-absent
-an editor performs per field:
+next transaction, not this one. A read that takes no transaction -
+`Array.Len`, `Node.Value(nil)` - goes through that view too while the
+scope is recording, from any goroutine; once `Commit` starts applying
+it queues on the mutex until the scope releases, so it never runs
+inside the instance beside the batch. That is enough for the
+create-if-absent an editor performs per field:
 
 ```go
 err := doc.Write(func(w *goyjs.WriteTxn) error {
