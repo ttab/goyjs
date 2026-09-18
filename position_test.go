@@ -1081,6 +1081,143 @@ func TestSameAddressesOneType(t *testing.T) {
 	}
 }
 
+// TestHoldsPlacesANodeInItsSubtree: a resolved position names the
+// innermost type, and Holds is how the value that holds that type
+// claims it - through every way a shared type can sit inside another.
+func TestHoldsPlacesANodeInItsSubtree(t *testing.T) {
+	d := New()
+	defer d.Close()
+
+	other := New()
+	defer other.Close()
+
+	// A body of two blocks under a nested map, the first block carrying
+	// an inline node in its delta and a shared type as a node
+	// attribute, beside a nested array holding a rich value and a
+	// scalar.
+	err := d.Write(func(w *WriteTxn) error {
+		d.Map("document").Set(w, "fields", MapValue(map[string]Input{
+			"body": XMLTextValue(nil, Delta{
+				Embed(XMLTextValue(
+					Attrs{"id": String("a"), "meta": TextValue(Delta{Insert("m", nil)})},
+					Delta{
+						Insert("Hej ", nil),
+						Embed(XMLTextValue(Attrs{"type": String("link")}, Delta{Insert("där", nil)}), nil),
+						Embed(JSONMap(map[string]Input{"kind": String("marker")}), nil),
+					},
+				), nil),
+				Embed(XMLTextValue(Attrs{"id": String("b")}, Delta{Insert("slut", nil)}), nil),
+			}),
+		}))
+		d.Map("document").Set(w, "items", ArrayValue(XMLTextValue(nil, Delta{Insert("ett", nil)})))
+		d.Map("document").Set(w, "title", String("x"))
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	txn := d.NewReadTxn()
+	defer txn.Commit()
+
+	document := d.Map("document")
+
+	fields, ok := document.Get(txn, "fields")
+	if !ok {
+		t.Fatal("no fields")
+	}
+
+	body, ok := fields.Map().Get(txn, "body")
+	if !ok {
+		t.Fatal("no body")
+	}
+
+	items, ok := document.Get(txn, "items")
+	if !ok {
+		t.Fatal("no items")
+	}
+
+	title, ok := document.Get(txn, "title")
+	if !ok {
+		t.Fatal("no title")
+	}
+
+	blocks := body.Delta()
+	blockA, blockB := *blocks[0].Embed, *blocks[1].Embed
+	inline := *blockA.Delta()[1].Embed
+
+	meta, ok := blockA.Attribute("meta")
+	if !ok {
+		t.Fatal("block a has no meta attribute")
+	}
+
+	item, ok := items.Array().Get(txn, 0)
+	if !ok {
+		t.Fatal("no item")
+	}
+
+	holds := []struct {
+		name string
+		v    Value
+		n    *Node
+	}{
+		{"a value holds its own node", body, body.Node()},
+		{"a field holds an embedded block", body, blockA.Node()},
+		{"a field holds the second block too", body, blockB.Node()},
+		{"a field holds an inline node inside a block", body, inline.Node()},
+		{"a block holds its inline node", blockA, inline.Node()},
+		{"a block holds a shared type in a node attribute", blockA, meta.Node()},
+		{"a map holds what its entries hold", fields, inline.Node()},
+		{"an array holds a rich element", items, item.Node()},
+	}
+
+	for _, c := range holds {
+		if !c.v.Holds(c.n) {
+			t.Errorf("%s: Holds = false", c.name)
+		}
+	}
+
+	doesNot := []struct {
+		name string
+		v    Value
+		n    *Node
+	}{
+		{"a block does not hold its sibling", blockA, blockB.Node()},
+		{"a block does not hold the field it is embedded in", blockA, body.Node()},
+		{"an inline node does not hold the block around it", inline, blockA.Node()},
+		{"another Doc's node", body, other.Text("body")},
+		{"nil", body, nil},
+		{"a scalar holds nothing", title, blockA.Node()},
+	}
+
+	for _, c := range doesNot {
+		if c.v.Holds(c.n) {
+			t.Errorf("%s: Holds = true", c.name)
+		}
+	}
+
+	// The case the method exists for: a caret resolved into a block is
+	// not Same as the field, and the field's value Holds it.
+	caret, err := blockB.Node().Position(txn, 2, AssocAfter)
+	if err != nil {
+		t.Fatalf("Position: %v", err)
+	}
+
+	r, err := d.Resolve(txn, caret)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+
+	if body.Node().Same(r.Node) {
+		t.Error("a caret in a block resolved as Same as the field")
+	}
+
+	if !body.Holds(r.Node) || blockA.Holds(r.Node) || !blockB.Holds(r.Node) {
+		t.Error("the field and the caret's block hold the caret, and the other block does not")
+	}
+}
+
 // TestPositionsUnderAScopeSeeItsOpeningState: a position made or
 // resolved under a write scope's view sees the document as the scope
 // opened, and the scope's own ops move it for the next reader.

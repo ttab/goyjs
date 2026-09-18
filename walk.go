@@ -202,6 +202,61 @@ func (v Value) Node() *Node {
 	return &Node{doc: v.doc, root: v.root, ref: v.ref}
 }
 
+// Holds reports whether v was read from the shared type n addresses,
+// or holds that type anywhere in its subtree: as an embed in a delta,
+// a child of an element or fragment, an entry of a map, an element of
+// an array or the value of a node attribute, recursively. It reads Go
+// memory only - the snapshot already carries its whole subtree - and
+// makes no call into the module.
+//
+// It is how a resolved position is placed in the value that holds the
+// type it landed in. A position resolves into the innermost type - the
+// paragraph block an editor embeds in a field, not the field - so
+// Node.Same against the field's node is false for a caret in one of
+// its blocks, and the field's Value Holds it. A nil n is held by
+// nothing.
+func (v Value) Holds(n *Node) bool {
+	if n == nil {
+		return false
+	}
+
+	if own := v.Node(); own != nil && own.Same(n) {
+		return true
+	}
+
+	for _, run := range v.delta {
+		if run.Embed != nil && run.Embed.Holds(n) {
+			return true
+		}
+	}
+
+	for _, child := range v.children {
+		if child.Holds(n) {
+			return true
+		}
+	}
+
+	for _, attr := range v.attrs {
+		if attr.Holds(n) {
+			return true
+		}
+	}
+
+	for _, elem := range v.list {
+		if elem.Holds(n) {
+			return true
+		}
+	}
+
+	for _, entry := range v.dict {
+		if entry.Holds(n) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Delta returns the text's content as a delta, for KindText and
 // KindXMLText, and nil for every other kind. It is what yjs's
 // toDelta() yields for the same text: runs in document order, each a

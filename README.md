@@ -215,7 +215,8 @@ to bytes and JSON recorded from the pinned yjs, and drives positions
 and ranges through the module - a span held while a peer types before
 it, at its edges and inside it, association at the exact boundary, a
 deleted unit collapsing, a deleted block reported gone, a position
-from a peer that is ahead reported unseen, and every refusal.
+from a peer that is ahead reported unseen, a field's value holding the
+block a caret resolved into, and every refusal.
 
 Nothing else needs node. If `node_modules` is missing the helper-driven
 tests skip with a hint rather than fail, and `doc_test.go`,
@@ -297,10 +298,15 @@ err = d.Write(func(w *goyjs.WriteTxn) error {
 })
 
 // Read where a peer's caret is from the position its editor publishes.
+// It resolves into the innermost type the caret lies in - the block,
+// not the body the block is embedded in - so the body's value Holds
+// it and the block's node is Same as it.
 var caret goyjs.Position
 _ = json.Unmarshal(awarenessField, &caret)
 r, err := d.Resolve(nil, caret)
-if err == nil && r.Node.Same(block) { /* the peer is in this block, at r.Offset */ }
+if err == nil && body.Holds(r.Node) { /* the peer is in this body ... */
+    if r.Node.Same(block) { /* ... in this block, at r.Offset */ }
+}
 ```
 
 ## Transaction model
@@ -435,9 +441,17 @@ should do. `Doc.ResolveRange` resolves both ends under one hold, and
 `ResolvedRange.Span()` answers the ordered start and length when both
 ends are in the same type - a length of 0 means the words between them
 were deleted - and `ok == false` when they are not, as a selection
-across blocks is. `Node.Same` and `Array.Same` match a resolved handle
-against one already read, by identity, which is how "is this peer's
-caret in the block I am about to edit" is answered.
+across blocks is.
+
+A position resolves into the innermost type it lies in. An editor that
+stores a field as a `Y.XmlText` of embedded paragraph blocks publishes
+its carets into the blocks, so a resolved caret's `Node` is a block,
+never the field. `Node.Same` and `Array.Same` match a resolved handle
+against one already read, by identity - "is this peer in this block" -
+and `Value.Holds` asks whether a value was read from that type or holds
+it anywhere in its subtree - "is this peer in this field", asked of the
+field's value, which already carries every block. Neither reads the
+document again.
 
 A `Position` has both encodings yjs defines, and both are pure Go, as
 the awareness protocol is. `Encode` and `DecodePosition` are the binary
@@ -454,6 +468,11 @@ field names slate-yjs uses.
 
 What a position does not promise:
 
+- **It does not name the value an application calls the field.** It
+  resolves into the innermost shared type it lies in, and `Same`
+  against a type that merely holds that one is false. Containment is
+  `Value.Holds`'s question; a program that matches carets against
+  fields with `Same` alone finds every one of them elsewhere.
 - **It is a place, not a lock and not a guarantee about content.** What
   lies between two positions may have been rewritten while both still
   resolve. An agent annotating a span it decided on earlier is

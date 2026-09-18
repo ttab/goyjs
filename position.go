@@ -680,7 +680,10 @@ type Resolved struct {
 	// through it, so that its kind is not yet known.
 	Kind Kind
 	// Node addresses the type when Kind is a rich kind and the type is
-	// a nested node or a root YText or YXmlFragment; nil otherwise. A
+	// a nested node or a root YText or YXmlFragment; nil otherwise. It
+	// is the innermost type the position lies in - a block embedded in
+	// a field, not the field - so Node.Same matches it against that
+	// block and Value.Holds places it in the field. A
 	// root YXmlText or YXmlElement, which yjs allows and yrs cannot
 	// name, resolves with its Kind and Root and no handle, as it is not
 	// addressable by name anywhere else in this package.
@@ -1009,8 +1012,13 @@ func kindOfTag(tag byte) (Kind, bool) {
 // Same reports whether n and o address the same shared type of the
 // same Doc: the same nested node by identity, or the same root by kind
 // and name. It is how a resolved position is matched against a node
-// the caller has already read - "is this peer's caret in the block I
-// am about to edit" - without reading either again.
+// the caller has already read, without reading either again.
+//
+// It is identity of one type, not containment. A position resolves
+// into the innermost type it lies in, so a caret in a paragraph block
+// an editor embeds in a field is Same as that block's node and not as
+// the field's; whether the field holds the block is Value.Holds's
+// question, asked of the field's value.
 func (n *Node) Same(o *Node) bool {
 	if n == nil || o == nil || n.doc != o.doc || n.ref != o.ref {
 		return false
