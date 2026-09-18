@@ -58,8 +58,9 @@ const stderrTail = 4 << 10
 // unusable; every later call fails with the same error, and Close is
 // the only thing left to do with it.
 //
-// This is what a yrs panic looks like now. Under cgo it aborted the
-// process; here it is an error from the call that caused it.
+// This is what a yrs panic looks like from Go: the module is built
+// with panic = "abort", the abort is a trap, and the trap is an error
+// from the call that caused it rather than the end of the process.
 type TrapError struct {
 	// Op is the export that trapped.
 	Op string
@@ -134,6 +135,13 @@ var exportNames = []string{
 	"last_error_code", "last_error",
 }
 
+// compiledModule compiles the embedded module once and hands out the
+// result. Everything it can fail at is a property of the module itself
+// - it does not compile, or it is missing an export - so caching the
+// failure for the life of the process is honest. Instantiation, which
+// allocates and can fail for reasons that pass, is deliberately not
+// done here: newInstance does it per document and a failure there is
+// retryable.
 func compiledModule() (wazero.Runtime, wazero.CompiledModule, error) {
 	moduleOnce.Do(func() {
 		ctx := context.Background()
@@ -169,25 +177,6 @@ func loadModule(ctx context.Context, rt wazero.Runtime) (wazero.CompiledModule, 
 		if _, ok := exports[name]; !ok {
 			return nil, fmt.Errorf("yrs.wasm does not export %q; the module is stale", name)
 		}
-	}
-
-	// Probe one instance for the ABI version so a stale module fails
-	// here, with a message that says so, rather than misreading a
-	// tree in the first Doc that uses it.
-	probe, err := rt.InstantiateModule(ctx, code, moduleConfig(nil))
-	if err != nil {
-		return nil, fmt.Errorf("instantiate yrs.wasm: %w", err)
-	}
-
-	defer func() { _ = probe.Close(ctx) }()
-
-	res, err := probe.ExportedFunction("abi_version").Call(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("abi_version: %w", err)
-	}
-
-	if got := uint32(res[0]); got != abiVersion {
-		return nil, fmt.Errorf("yrs.wasm has ABI version %d, this binding needs %d", got, abiVersion)
 	}
 
 	return code, nil
@@ -231,6 +220,7 @@ type instance struct {
 	// every call after it. Nothing is read from a trapped instance.
 	trapped *TrapError
 
+	abiVer                                                    api.Function
 	memAlloc, memFree                                         api.Function
 	docNew, docDestroy, docClientID                           api.Function
 	applyV1, applyV2                                          api.Function
@@ -263,6 +253,7 @@ func newInstance(clientID uint64) (*instance, error) {
 		stack:  make([]uint64, stackSize),
 	}
 
+	in.abiVer = mod.ExportedFunction("abi_version")
 	in.memAlloc = mod.ExportedFunction("mem_alloc")
 	in.memFree = mod.ExportedFunction("mem_free")
 	in.docNew = mod.ExportedFunction("doc_new")
@@ -282,6 +273,15 @@ func newInstance(clientID uint64) (*instance, error) {
 	in.lastErrorCode = mod.ExportedFunction("last_error_code")
 	in.lastError = mod.ExportedFunction("last_error")
 
+	// Checked before the document exists, so a module that does not
+	// speak this ABI fails with a message that says so rather than
+	// misreading a tree in the first document that uses it.
+	if err := in.checkABI(); err != nil {
+		in.close()
+
+		return nil, err
+	}
+
 	handle, err := in.call32("doc_new", in.docNew, clientID)
 	if err != nil {
 		in.close()
@@ -299,6 +299,24 @@ func newInstance(clientID uint64) (*instance, error) {
 	in.handle = handle
 
 	return in, nil
+}
+
+// checkABI refuses a module whose ABI is not the one this binding
+// speaks. One wasm call per document, against an instance that had to
+// be created anyway.
+func (in *instance) checkABI() error {
+	got, err := in.call32("abi_version", in.abiVer)
+	if err != nil {
+		return err
+	}
+
+	if got != abiVersion {
+		return fmt.Errorf(
+			"yrs.wasm has ABI version %d, this binding needs %d",
+			got, abiVersion)
+	}
+
+	return nil
 }
 
 // close drops the instance. Dropping the instance is what returns its
@@ -368,12 +386,24 @@ func (in *instance) buffer(op string, fn api.Function, params ...uint64) ([]byte
 
 	view, ok := in.mem.Read(ptr, n)
 	if !ok {
+		// The buffer is the module's to hand over and ours to release
+		// even when we cannot read it, or a rejected result leaks it
+		// for the life of the instance.
+		in.free(ptr, n)
+
 		return nil, fmt.Errorf("goyjs: %s returned %d bytes at %#x, outside the module's memory", op, n, ptr)
 	}
 
 	out := make([]byte, n)
 	copy(out, view)
 	in.free(ptr, n)
+
+	// A free that traps leaves the instance dead. The bytes above are
+	// already ours and are correct, but reporting success would hand
+	// the caller a result from an instance that can no longer be used.
+	if in.trapped != nil {
+		return nil, in.trapped
+	}
 
 	return out, nil
 }

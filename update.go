@@ -143,8 +143,7 @@ func (d *Doc) diff(op string, sv []byte, v2 bool) []byte {
 
 // mustBuffer runs a buffer-producing call under txMu. The methods it
 // serves return no error, so a failure - a trap, or a state vector the
-// module cannot read - panics with the error; both are conditions the
-// cgo binding could not report at all.
+// module cannot read - panics with the error.
 func (d *Doc) mustBuffer(fn func(in *instance) ([]byte, error)) []byte {
 	var out []byte
 

@@ -170,8 +170,7 @@ func (v Value) Array() *Array {
 //
 // It takes no transaction, unlike the readers on Map and Array: the
 // module rendered the text during the export that produced the Value,
-// so there is nothing left to read. The cgo binding, which fetched the
-// string per call, needed one.
+// so there is nothing left to read.
 func (v Value) RichString() (string, bool) {
 	switch v.kind {
 	case KindText, KindXMLText, KindXMLElem:
@@ -213,9 +212,9 @@ type rootRef struct {
 // NewReadTxn opens a read transaction on the document. Commit it to
 // release the document; until then every other call on the Doc blocks.
 //
-// Doc.Map and Doc.Array may be called before or after this; unlike the
-// cgo binding, they touch nothing and cannot deadlock against an open
-// transaction. Resolving roots first remains the idiomatic order.
+// Doc.Map and Doc.Array may be called before or after this: they touch
+// nothing and cannot deadlock against an open transaction. Resolving
+// roots first remains the idiomatic order.
 func (d *Doc) NewReadTxn() *ReadTxn {
 	d.txMu.Lock()
 
@@ -231,7 +230,15 @@ func (d *Doc) NewReadTxn() *ReadTxn {
 }
 
 // Commit releases the transaction. Safe to call more than once.
+//
+// The cache lock is held for the whole body. A no-transaction read on
+// another goroutine may be inside tryRoot and therefore inside the
+// instance, and txMu must not be released - which would admit a
+// writer - until that read has left it.
 func (t *ReadTxn) Commit() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	if !t.open {
 		return
 	}
@@ -242,25 +249,38 @@ func (t *ReadTxn) Commit() {
 }
 
 // root returns the exported tree of a named root, from the cache or
-// the module.
+// the module. Reading through a committed transaction is a caller
+// error and panics.
 func (t *ReadTxn) root(kind rootKind, name string) Value {
+	v, ok := t.tryRoot(kind, name)
+	if !ok {
+		panic("goyjs: read through a committed ReadTxn")
+	}
+
+	return v
+}
+
+// tryRoot is root for a transaction the caller found rather than was
+// handed: it reports false for a committed transaction instead of
+// panicking, so the caller can fall back to a transaction of its own.
+func (t *ReadTxn) tryRoot(kind rootKind, name string) (Value, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if !t.open {
-		panic("goyjs: read through a committed ReadTxn")
+		return Value{}, false
 	}
 
 	ref := rootRef{kind: kind, name: name}
 
 	if v, ok := t.roots[ref]; ok {
-		return v
+		return v, true
 	}
 
 	v := t.doc.live().exportRoot(kind, name)
 	t.roots[ref] = v
 
-	return v
+	return v, true
 }
 
 // exportRoot fetches a root's whole subtree. The caller holds txMu.
@@ -295,16 +315,26 @@ func (in *instance) exportRoot(kind rootKind, name string) Value {
 // rootValue reads a root under a transaction: the one given, else the
 // one the Doc has open, else a transaction of its own for the call.
 func (d *Doc) rootValue(t *ReadTxn, kind rootKind, name string) Value {
-	if t == nil {
-		t = d.reading.Load()
-	}
-
 	if t != nil {
 		if t.doc != d {
 			panic("goyjs: ReadTxn belongs to another Doc")
 		}
 
 		return t.root(kind, name)
+	}
+
+	// The transaction the Doc has open, if it has one. It can commit
+	// between the load and the read, in which case the read falls back
+	// to a transaction of its own: a caller that never asked for a
+	// transaction cannot be held to its lifetime.
+	if open := d.reading.Load(); open != nil {
+		if open.doc != d {
+			panic("goyjs: ReadTxn belongs to another Doc")
+		}
+
+		if v, ok := open.tryRoot(kind, name); ok {
+			return v
+		}
 	}
 
 	d.txMu.Lock()

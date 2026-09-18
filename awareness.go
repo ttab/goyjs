@@ -295,6 +295,17 @@ func (a *Awareness) ApplyUpdate(update []byte, origin any) error {
 			return fmt.Errorf("awareness: entry %d state: %w", i, err)
 		}
 
+		// A state is stored as json.RawMessage and handed to callers
+		// to unmarshal, so it has to be valid JSON before it goes in
+		// the map: y-protocols parses here and rejects the update, and
+		// one peer's malformed frame must not make States unusable for
+		// every reader of the document.
+		if stateStr != jsonNull && !json.Valid([]byte(stateStr)) {
+			a.mu.Unlock()
+
+			return fmt.Errorf("awareness: entry %d state is not valid JSON", i)
+		}
+
 		meta, hadMeta := a.metas[cid]
 		_, hadState := a.states[cid]
 		isNull := stateStr == jsonNull

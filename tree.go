@@ -71,22 +71,24 @@ func (t *treeDecoder) byte() (byte, error) {
 	return b[0], nil
 }
 
-// count reads a container's element count and returns it with a
-// capacity to preallocate: the count capped by the bytes remaining,
-// since every element takes at least one byte. A corrupt count then
-// cannot reserve gigabytes before the first element read fails.
-func (t *treeDecoder) count() (int, int, error) {
+// count reads a container's element count, refusing one larger than
+// the bytes remaining. Every element takes at least one byte, so such
+// a count cannot be honest, and accepting it would either reserve
+// gigabytes or - once the count no longer fits an int and turns
+// negative - decode a corrupt tree as an empty container with no error
+// at all. The count that survives this is safe to preallocate.
+func (t *treeDecoder) count() (int, error) {
 	n, err := t.d.ReadVarUint()
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 
-	remaining := len(t.d.Remaining())
-	if n > uint64(remaining) {
-		return int(n), remaining, nil
+	if remaining := len(t.d.Remaining()); n > uint64(remaining) {
+		return 0, fmt.Errorf(
+			"container count %d exceeds the %d bytes remaining", n, remaining)
 	}
 
-	return int(n), int(n), nil
+	return int(n), nil
 }
 
 //nolint:gocyclo // tag dispatch is naturally branchy.
@@ -197,12 +199,12 @@ func (t *treeDecoder) value() (Value, error) {
 }
 
 func (t *treeDecoder) list() ([]Value, error) {
-	n, capacity, err := t.count()
+	n, err := t.count()
 	if err != nil {
 		return nil, err
 	}
 
-	items := make([]Value, 0, capacity)
+	items := make([]Value, 0, n)
 
 	for i := 0; i < n; i++ {
 		v, err := t.value()
@@ -217,12 +219,12 @@ func (t *treeDecoder) list() ([]Value, error) {
 }
 
 func (t *treeDecoder) dict() (map[string]Value, error) {
-	n, capacity, err := t.count()
+	n, err := t.count()
 	if err != nil {
 		return nil, err
 	}
 
-	entries := make(map[string]Value, capacity)
+	entries := make(map[string]Value, n)
 
 	for i := 0; i < n; i++ {
 		key, err := t.d.ReadVarString()

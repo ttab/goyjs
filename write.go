@@ -12,12 +12,9 @@ package goyjs
 // has not seen it. A missing root is therefore never an error here.
 //
 // There is no write transaction to batch a sequence of them into one
-// yrs transaction, and no way to tag one with an origin. The cgo
-// binding exported a WriteTxn that did neither either - it was a mutex
-// scope no write method accepted - so nothing was lost in dropping it.
-// The module's write exports take origin bytes, so both can be added
-// without an ABI change: see docs/abi.md, "Notes on the write
-// exports".
+// yrs transaction, and no way to tag one with an origin. The module's
+// write exports take origin bytes, so both can be added without an ABI
+// change: see docs/abi.md, "Notes on the write exports".
 
 // MapSetString sets a key in the named root YMap to a string value.
 func (d *Doc) MapSetString(name, key, value string) error {

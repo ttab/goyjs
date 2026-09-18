@@ -11,11 +11,10 @@
 // share a *Doc and will queue on that mutex. Close drops the instance,
 // which is how its memory comes back - wasm linear memory only grows.
 //
-// A yrs panic, which aborted the process under the cgo binding this
-// package grew out of, is a wasm trap here. It surfaces as a
-// *TrapError from the call that caused it, or as a panic carrying one
-// from the methods that return no error, and the Doc is dead
-// afterwards.
+// A yrs panic is a wasm trap, which the runtime returns as an error
+// rather than taking the process down. It surfaces as a *TrapError
+// from the call that caused it, or as a panic carrying one from the
+// methods that return no error, and the Doc is dead afterwards.
 package goyjs
 
 import (
@@ -132,9 +131,9 @@ func (d *Doc) ClientID() uint64 {
 }
 
 // live returns the instance for a call made under txMu, panicking if
-// the Doc has been closed. Under the cgo binding a closed Doc was a
-// nil pointer into C; a clear panic is the improvement available
-// without changing the API.
+// the Doc has been closed. Using a closed Doc is a caller error with
+// no sensible return value, so it panics with a message that says
+// exactly that.
 func (d *Doc) live() *instance {
 	if d.inst == nil {
 		panic("goyjs: use of a closed Doc")

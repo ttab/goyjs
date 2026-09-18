@@ -33,9 +33,9 @@ never the module.
   panic - historically a malformed v2 update - becomes a wasm
   `unreachable` trap. wazero returns it as an error from the call, the
   panic message has gone to the instance's stderr, and the instance's
-  state is undefined afterwards: the binding discards the `Doc`. This
-  is the whole reason the process survives what used to abort it under
-  cgo.
+  state is undefined afterwards: the binding discards the `Doc`. A
+  panic inside the document implementation therefore costs one
+  document, not the process.
 - **No transaction handles.** Every export opens the yrs transaction it
   needs and commits it before returning. The Go binding's `ReadTxn` is
   its own mutex and cache, not module state, and a write is a single
@@ -122,9 +122,8 @@ Notes on the write exports:
 - The **origin** bytes, when non-empty, become the yrs transaction's
   origin. The binding always passes an empty one: no Go-side write API
   takes an origin, and nothing observes one. The parameter is here so
-  that one can be added without an ABI change, which is why the cgo
-  binding's origin-taking `NewWriteTxn` could be dropped without
-  closing the door on it.
+  that a Go-side write API taking an origin can be added later without
+  an ABI change.
 - **Root creation** happens before the write transaction opens, because
   yrs needs the store to itself to create a root type. Creating a root
   writes nothing to the document: an update produced afterwards
@@ -199,11 +198,12 @@ string    := varuint byte-length, that many bytes of UTF-8
 
 Things a reader has to know that the table does not say:
 
-- **Numbers.** yrs keeps two numeric kinds and so does the encoding. A
-  JavaScript integer arrives from yjs as `Any::Number` and is therefore
-  a `FLOAT`; `INT` is yrs's `BigInt`, which yjs only produces for a
-  `BigInt` value. `FLOAT` and `INT` map to goyjs `KindFloat` and
-  `KindInt` unchanged from the cgo binding.
+- **Numbers.** yrs keeps two numeric kinds and so does the encoding,
+  and they map to `KindFloat` and `KindInt`. Every number from a yjs
+  peer is a `FLOAT`: a JavaScript integer arrives as `Any::Number`, and
+  yjs throws on a `BigInt` rather than encoding one, so `INT` — yrs's
+  `BigInt` — reaches a document only from a yrs-based producer. Do not
+  write a decoder that expects `KindInt` for integers.
 - **Order.** Map entries come in yrs's iteration order, which is
   unspecified; two exports of the same document may differ in byte
   order. Array elements are in array order. Nothing may compare two

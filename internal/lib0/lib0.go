@@ -96,6 +96,15 @@ func (d *Decoder) ReadVarUint() (uint64, error) {
 		b := d.buf[d.pos]
 		d.pos++
 
+		// The last byte a uint64 can reach carries one significant
+		// bit. Anything above it would be shifted out silently, so an
+		// overlong encoding is refused rather than decoded to a
+		// truncated value - the Rust decoder refuses it too, and the
+		// two sides must agree on what is representable.
+		if shift == 63 && b&0x7F > 1 {
+			return 0, ErrOverflow
+		}
+
 		v |= uint64(b&0x7F) << shift
 		if b < 0x80 {
 			return v, nil

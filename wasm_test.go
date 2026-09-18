@@ -236,8 +236,8 @@ func TestEmptyNestedContainersAreNonNil(t *testing.T) {
 	}
 }
 
-// TestClosedDocPanicsClearly: the cgo binding dereferenced a nil C
-// pointer; this one says what happened.
+// TestClosedDocPanicsClearly: every entry point on a closed Doc panics
+// with a message naming the mistake.
 func TestClosedDocPanicsClearly(t *testing.T) {
 	d := New()
 	d.Close()
