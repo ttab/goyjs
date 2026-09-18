@@ -239,6 +239,7 @@ type instance struct {
 	applyV1, applyV2                                          api.Function
 	stateVector, encodeStateV1, encodeStateV2, diffV1, diffV2 api.Function
 	export, exportRef, writeBatch                             api.Function
+	posAt, posResolve                                         api.Function
 	lastErrorCode, lastError, lastErrorIndex                  api.Function
 }
 
@@ -282,6 +283,8 @@ func newInstance(clientID uint64) (*instance, error) {
 	in.export = mod.ExportedFunction("export")
 	in.exportRef = mod.ExportedFunction("export_ref")
 	in.writeBatch = mod.ExportedFunction("write_batch")
+	in.posAt = mod.ExportedFunction("position_at")
+	in.posResolve = mod.ExportedFunction("position_resolve")
 	in.lastErrorCode = mod.ExportedFunction("last_error_code")
 	in.lastError = mod.ExportedFunction("last_error")
 	in.lastErrorIndex = mod.ExportedFunction("last_error_index")

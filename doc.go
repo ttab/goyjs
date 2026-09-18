@@ -5,7 +5,9 @@
 // state vectors and diffs, a walk over the document - YMap and YArray
 // entries, and the rich types as deltas, attributes and children -
 // writes of every one of those kinds as batches, each applied in one
-// transaction, and the awareness protocol.
+// transaction, relative positions - a place in a text that stays the
+// same place while peers edit around it, in both encodings yjs
+// defines - and the awareness protocol.
 //
 // Every index and length on a text is in UTF-16 code units, the unit
 // yjs counts; UTF16Len measures a Go string in it.

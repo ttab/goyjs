@@ -3,9 +3,10 @@
 // protocol (varstring of JSON) and the Hocuspocus envelope (varstring
 // doc name + varuint type + payload).
 //
-// Only varuint and varstring are implemented because that's all the
-// formats need. Adding more primitives is mechanical when the need
-// arises.
+// Only varuint, the signed varint and varstring are implemented
+// because that's all the formats need - the signed varint carries a
+// relative position's association. Adding more primitives is
+// mechanical when the need arises.
 package lib0
 
 import "errors"
@@ -43,6 +44,44 @@ func (e *Encoder) WriteVarUint(v uint64) {
 	}
 
 	e.buf = append(e.buf, byte(v))
+}
+
+// WriteVarInt appends a lib0 signed varint encoding of v. The first
+// byte carries six bits of magnitude, the sign in 0x40 and a
+// continuation flag in 0x80; every later byte carries seven bits and
+// a continuation flag. It is what lib0's writeVarInt produces, and
+// how a relative position's association travels.
+func (e *Encoder) WriteVarInt(v int64) {
+	neg := v < 0
+	// uint64(-v) is the magnitude for every value including MinInt64,
+	// whose negation wraps to itself in int64 and reads as 1<<63.
+	u := uint64(v)
+	if neg {
+		u = uint64(-v)
+	}
+
+	first := byte(u & 0x3F)
+	if neg {
+		first |= 0x40
+	}
+
+	u >>= 6
+	if u > 0 {
+		first |= 0x80
+	}
+
+	e.buf = append(e.buf, first)
+
+	for u > 0 {
+		b := byte(u & 0x7F)
+
+		u >>= 7
+		if u > 0 {
+			b |= 0x80
+		}
+
+		e.buf = append(e.buf, b)
+	}
 }
 
 // WriteVarString appends a varstring (varuint length + UTF-8 bytes).
@@ -117,6 +156,46 @@ func (d *Decoder) ReadVarUint() (uint64, error) {
 	}
 
 	return 0, ErrTruncated
+}
+
+// ReadVarInt decodes a lib0 signed varint. A magnitude that does not
+// fit in 63 bits is ErrOverflow: lib0 stops at 2^53, so nothing yjs
+// produces comes near it, and refusing is better than wrapping.
+func (d *Decoder) ReadVarInt() (int64, error) {
+	if d.pos >= len(d.buf) {
+		return 0, ErrTruncated
+	}
+
+	r := d.buf[d.pos]
+	d.pos++
+
+	num := uint64(r & 0x3F)
+	neg := r&0x40 != 0
+	shift := uint(6)
+
+	for r&0x80 != 0 {
+		if d.pos >= len(d.buf) {
+			return 0, ErrTruncated
+		}
+
+		r = d.buf[d.pos]
+		d.pos++
+
+		// Bits 62 and up: the byte at shift 62 may carry one bit, and
+		// nothing beyond it may carry any.
+		if shift > 62 || (shift == 62 && r&0x7F > 1) {
+			return 0, ErrOverflow
+		}
+
+		num |= uint64(r&0x7F) << shift
+		shift += 7
+	}
+
+	if neg {
+		return -int64(num), nil
+	}
+
+	return int64(num), nil
 }
 
 // ReadVarString decodes a varstring (varuint length + UTF-8 bytes).

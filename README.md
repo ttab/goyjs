@@ -19,6 +19,10 @@ participant needs on the server side:
   records text inserts, deletes, formats and deltas, node attributes,
   children, map and array entries and the creation of rich values
   whole, and applies them in one yrs transaction or not at all.
+- Relative positions - a place in a text, an array or an XML node's
+  children that stays the same place while peers edit around it - in
+  both encodings yjs defines, created from an index and resolved back
+  to a node and an offset.
 - The Yjs awareness protocol, in pure Go, wire-compatible with
   [`y-protocols/awareness`](https://github.com/yjs/y-protocols).
 
@@ -74,9 +78,10 @@ rust/                    the crate: yrs behind a flat ABI, see docs/abi.md
 yrs.wasm                 the crate compiled to wasm32-wasip1 (committed)
 scripts/build-wasm.sh    rebuilds yrs.wasm in the pinned Docker image
 docs/abi.md              the export set, the tree encoding, the error path
-*.go                     the goyjs package; wasm.go is the wazero plumbing
-internal/lib0/           lib0 varuint/varstring primitives, shared by the awareness
-                         codec and the tree codec
+*.go                     the goyjs package; wasm.go is the wazero plumbing,
+                         position.go the positions and both their codecs
+internal/lib0/           lib0 varuint/varint/varstring primitives, shared by the
+                         awareness codec, the position codecs and the tree codec
 testdata/node/           the yjs + y-protocols conformance helper
 testdata/golden/         update bytes recorded across a module change
 ```
@@ -183,10 +188,18 @@ versions in the committed `testdata/node/package-lock.json` - yjs
 13.6.21 and y-protocols 1.0.6 - and moving them is a deliberate change
 to what the binding is held to, not an install-time resolution.
 
+`position_test.go` needs no node either: it holds both position codecs
+to bytes and JSON recorded from the pinned yjs, and drives positions
+and ranges through the module - a span held while a peer types before
+it, at its edges and inside it, association at the exact boundary, a
+deleted unit collapsing, a deleted block reported gone, a position
+from a peer that is ahead reported unseen, and every refusal.
+
 Nothing else needs node. If `node_modules` is missing the helper-driven
 tests skip with a hint rather than fail, and `doc_test.go`,
-`wasm_test.go`, `golden_test.go` and the lib0 tests run regardless;
-`make build`, `make vet` and `make lint` never touch it.
+`wasm_test.go`, `golden_test.go`, `position_test.go` and the lib0 tests
+run regardless; `make build`, `make vet` and `make lint` never touch
+it.
 
 ## API sketch
 
@@ -242,6 +255,30 @@ err := d.Write(func(w *goyjs.WriteTxn) error {
     return nil
 })
 if errors.Is(err, goyjs.ErrStaleNode) { /* a peer removed the block: re-read */ }
+
+// Hold a span while deciding what to do with it: a Range follows the
+// text it was taken over, whatever a human types meanwhile. Resolve
+// it under the scope that writes, so nothing lands in between.
+held, _ := block.Range(nil, start, goyjs.UTF16Len("quick"))
+// ... time passes, peers edit ...
+err = d.Write(func(w *goyjs.WriteTxn) error {
+    rr, err := d.ResolveRange(w.ReadTxn(), held)
+    if err != nil {
+        return err                        // ErrStaleNode: the block is gone
+    }
+    at, n, ok := rr.Span()
+    if !ok || n == 0 {
+        return nil                        // the ends parted, or the words are gone
+    }
+    rr.Anchor.Node.Format(w, at, n, goyjs.Attrs{"comment": goyjs.String("c1")})
+    return nil
+})
+
+// Read where a peer's caret is from the position its editor publishes.
+var caret goyjs.Position
+_ = json.Unmarshal(awarenessField, &caret)
+r, err := d.Resolve(nil, caret)
+if err == nil && r.Node.Same(block) { /* the peer is in this block, at r.Offset */ }
 ```
 
 ## Transaction model
@@ -314,6 +351,115 @@ never gone.
 `Array.Len()` takes no transaction. On a nested array it reads the
 snapshot; on a root array it reads through the `Doc`'s open `ReadTxn`
 if there is one, else under a transaction of its own.
+
+### Positions and ranges
+
+An offset is true only for the document it was computed from: a human
+typing before it moves the text out from under it. A `Position` names
+a place by the identity of what is there - one UTF-16 unit of a text,
+one array element, one child of an XML node - so it stays the same
+place while peers edit around it. Yjs calls it a relative position and
+yrs a sticky index; it is what an editor publishes into awareness for
+a caret, and what an agent holds while it decides what to do with a
+span it has read.
+
+`Node.Position(txn, index, assoc)` and `Array.Position` create one at
+an index, as yjs's `createRelativePositionFromTypeIndex` does, with
+the same refusals as a write: an index past the end or inside a
+surrogate pair is `ErrOutOfRange`, a nested node that is gone is
+`ErrStaleNode`. `Doc.Resolve(txn, p)` maps a position back onto the
+document as the transaction sees it - the `Kind` of the type it points
+into, a `Node` or `Array` handle for it, the `Offset` in the type's
+units and a `Deleted` flag - as yjs's
+`createAbsolutePositionFromRelativePosition(rpos, doc, false)` does,
+with the outcomes yjs folds into `null` or a plausible offset told
+apart:
+
+- **`ErrPositionUnseen`** - the document has not received the content
+  the position names. The peer that made it is ahead; sync and resolve
+  again. This is not staleness.
+- **`ErrStaleNode`** - the type the position points into is deleted,
+  or its content has been garbage-collected with it. A deleted block
+  is a normal outcome of concurrent editing; re-read the parent and
+  decide again. yjs answers an offset into the deleted type here; this
+  package reports a deleted type as gone everywhere.
+- **`ErrOutOfRange`** - the offset falls inside a surrogate pair, which
+  only a position created there by a producer without this package's
+  check can produce.
+- **A deleted unit is not an error.** The position collapses to where
+  the unit was, under either association, and `Resolved.Deleted` says
+  so: the place still resolves, the content it named is gone.
+- Any other `*PositionError` is a caller error: a position into a map,
+  which has no order for a position to hold, or the zero `Position`.
+
+The association is what a position does at the exact gap it names, and
+it is the whole difference between a caret and an annotation.
+`AssocAfter`, yjs's default, sticks to the unit after the gap: text
+inserted exactly there lands before the position and moves it right.
+`AssocBefore` sticks to the unit before: text inserted there lands after
+the position and leaves it. At the edges of a type, `AssocBefore` at
+index 0 and `AssocAfter` at the end stick to the type itself and stay
+at its start or end whatever is prepended or appended.
+
+`Node.Range(txn, index, length)` takes a `Range` - an anchor and a focus,
+which is what a selection is - over a span, pinned so that typing at
+either edge stays outside it: the anchor sticks `AssocAfter` to the
+first unit inside, the focus `AssocBefore` to the last. Text typed
+inside the span extends it, which is what a comment on "these words"
+should do. `Doc.ResolveRange` resolves both ends under one hold, and
+`ResolvedRange.Span()` answers the ordered start and length when both
+ends are in the same type - a length of 0 means the words between them
+were deleted - and `ok == false` when they are not, as a selection
+across blocks is. `Node.Same` and `Array.Same` match a resolved handle
+against one already read, by identity, which is how "is this peer's
+caret in the block I am about to edit" is answered.
+
+A `Position` has both encodings yjs defines, and both are pure Go, as
+the awareness protocol is. `Encode` and `DecodePosition` are the binary
+form of `encodeRelativePosition` / `decodeRelativePosition`, byte for
+byte; `MarshalJSON` and `UnmarshalJSON` are the JSON form of
+`relativePositionToJSON` / `createRelativePositionFromJSON`, which is
+what an awareness state carries, key order and omissions included, and
+the decoder also reads the `JSON.stringify` of a `RelativePosition`
+instance, where an absent anchor is `null`. Unknown keys are ignored,
+so the envelope an editor wraps a position in - which field it sits
+under, what is beside it - is the application's to decode; the library
+stops at the position. `Range` marshals as `{"anchor", "focus"}`, the
+field names slate-yjs uses.
+
+What a position does not promise:
+
+- **It is a place, not a lock and not a guarantee about content.** What
+  lies between two positions may have been rewritten while both still
+  resolve. An agent annotating a span it decided on earlier is
+  annotating the place; a peer may have changed the words.
+- **The two forms are not interchangeable.** yjs records the type a
+  position was made in beside an item anchor, and the JSON form carries
+  that hint while the binary form drops it - so a position that has
+  been through `Encode` is not `Equal` to the original and marshals
+  differently. `Equal` is yjs's `compareRelativePositions`, hint
+  included; two positions that are not `Equal` may resolve to the same
+  place. Round trips within one form are byte-stable for everything
+  the pinned yjs emits.
+- **Root `Y.XmlText` and `Y.XmlElement`** resolve with a `Kind` and a
+  `Root()` name and no handle, as they are not addressable by name
+  anywhere else in this package. A root learned only from peers'
+  updates, with nothing yet written through it, has no kind of its own
+  and resolves `KindUndefined` with no handle too; `Root()` names it,
+  and `Doc.Text(name)` reads it under the kind the caller knows. A root
+  the document has never seen resolves `KindUndefined` at offset 0 and
+  is not created.
+- **Resolution is one module call per position**, not a cached read,
+  and under a write scope's `ReadTxn` it sees the document as the
+  scope opened: resolve before recording ops on the same node, or
+  account for what the scope's own earlier ops moved.
+- **Undone deletions are not followed.** Nothing on this document
+  records them, so the result is yjs's with
+  `followUndoneDeletions = false`, which is what yjs recommends for a
+  position shared between peers.
+- **No arithmetic.** No ordering of two positions short of resolving
+  both, no offsetting a position by n, and no positions into maps or
+  sub-documents.
 
 ### Writing
 
@@ -432,7 +578,12 @@ The cost of a panic inside the document implementation is one
 document, not the process.
 
 `WriteTxn.Commit` returns a `*WriteError` for a batch the module or
-the binding refused; see "Writing".
+the binding refused; see "Writing". `Node.Position`, `Node.Range`,
+`Doc.Resolve` and `Doc.ResolveRange` return a `*PositionError` for a
+position the module refused, matched with `errors.Is` against
+`ErrPositionUnseen`, `ErrStaleNode` and `ErrOutOfRange`; see
+"Positions and ranges". `DecodePosition` and `Position.UnmarshalJSON`
+return plain errors for malformed input.
 
 Methods that return no error - `StateVectorV1`, `EncodeDiffV1`, the
 readers - panic with the error when the module fails them. Those

@@ -354,18 +354,25 @@ func (w *WriteTxn) record(target writeTarget, kind byte, payload func(e *lib0.En
 	}
 
 	w.ops.WriteBytes([]byte{kind})
-
-	if target.ref.nested {
-		w.ops.WriteBytes([]byte{targetRef})
-		w.ops.WriteVarUint(target.ref.client)
-		w.ops.WriteVarUint(uint64(target.ref.clock))
-	} else {
-		w.ops.WriteBytes([]byte{targetRoot, byte(target.root.kind)})
-		w.ops.WriteVarString(target.root.name)
-	}
-
+	encodeTargetTo(&w.ops, target)
 	payload(&w.ops)
 	w.n++
+}
+
+// encodeTargetTo writes a target in the batch encoding: a root by kind
+// and name, or a nested type by ref. position_at takes the same
+// encoding, which is why it is not inline in record.
+func encodeTargetTo(e *lib0.Encoder, target writeTarget) {
+	if target.ref.nested {
+		e.WriteBytes([]byte{targetRef})
+		e.WriteVarUint(target.ref.client)
+		e.WriteVarUint(uint64(target.ref.clock))
+
+		return
+	}
+
+	e.WriteBytes([]byte{targetRoot, byte(target.root.kind)})
+	e.WriteVarString(target.root.name)
 }
 
 // checked runs a recording-time check and records its failure. It
