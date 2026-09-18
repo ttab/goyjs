@@ -805,3 +805,121 @@ fn read_tree(dec: &mut tree::Decoder) -> Tree {
         other => panic!("unexpected tag {other}"),
     }
 }
+
+#[test]
+fn indices_inside_a_surrogate_pair_are_refused() {
+    let doc = new_doc(1);
+
+    // 😀 is two UTF-16 units, so index 1 is inside it.
+    let mut b = Batch::new();
+    text_insert(
+        b.root(write::TEXT_INSERT, write::ROOT_TEXT, "t"),
+        0,
+        "😀abc",
+        true,
+    );
+    b.apply(&doc).unwrap();
+    let before = state(&doc);
+
+    let refused = |b: Batch, what: &str| {
+        let err = b.apply(&doc).unwrap_err();
+        assert_eq!(err.code, OUT_OF_RANGE, "{what}: {}", err.message);
+        assert!(
+            err.message.contains("surrogate pair"),
+            "{what}: {}",
+            err.message
+        );
+        assert_eq!(state(&doc), before, "{what} changed the document");
+    };
+
+    let mut b = Batch::new();
+    text_insert(
+        b.root(write::TEXT_INSERT, write::ROOT_TEXT, "t"),
+        1,
+        "X",
+        false,
+    );
+    refused(b, "insert");
+
+    let mut b = Batch::new();
+    let enc = b.root(write::TEXT_INSERT_EMBED, write::ROOT_TEXT, "t");
+    enc.varuint(1);
+    enc.tag(tree::JSON_MAP);
+    enc.varuint(0);
+    no_attrs(enc);
+    refused(b, "embed");
+
+    let mut b = Batch::new();
+    let enc = b.root(write::TEXT_DELETE, write::ROOT_TEXT, "t");
+    enc.varuint(1);
+    enc.varuint(1);
+    refused(b, "delete starting inside");
+
+    let mut b = Batch::new();
+    let enc = b.root(write::TEXT_DELETE, write::ROOT_TEXT, "t");
+    enc.varuint(0);
+    enc.varuint(1);
+    refused(b, "delete ending inside");
+
+    let mut b = Batch::new();
+    let enc = b.root(write::TEXT_FORMAT, write::ROOT_TEXT, "t");
+    enc.varuint(1);
+    enc.varuint(2);
+    bold(enc);
+    refused(b, "format");
+
+    // A delta whose retain lands inside the pair, and one whose delete
+    // does.
+    let mut b = Batch::new();
+    let enc = b.root(write::TEXT_APPLY_DELTA, write::ROOT_TEXT, "t");
+    enc.varuint(2);
+    enc.tag(tree::OP_RETAIN);
+    enc.varuint(1);
+    no_attrs(enc);
+    enc.tag(tree::OP_TEXT);
+    enc.str("X");
+    no_attrs(enc);
+    refused(b, "delta retain");
+
+    let mut b = Batch::new();
+    let enc = b.root(write::TEXT_APPLY_DELTA, write::ROOT_TEXT, "t");
+    enc.varuint(1);
+    enc.tag(tree::OP_DELETE);
+    enc.varuint(1);
+    refused(b, "delta delete");
+
+    // A pair the batch itself inserts is a pair too: "😀abc" + "😀" at
+    // 5 makes index 6 fall inside the new one.
+    let mut b = Batch::new();
+    text_insert(
+        b.root(write::TEXT_INSERT, write::ROOT_TEXT, "t"),
+        5,
+        "😀",
+        false,
+    );
+    text_insert(
+        b.root(write::TEXT_INSERT, write::ROOT_TEXT, "t"),
+        6,
+        "X",
+        false,
+    );
+    let err = b.apply(&doc).unwrap_err();
+    assert_eq!(err.code, OUT_OF_RANGE);
+    assert_eq!(err.index, 1);
+    assert_eq!(state(&doc), before);
+
+    // The boundary after the pair is fine.
+    let mut b = Batch::new();
+    text_insert(
+        b.root(write::TEXT_INSERT, write::ROOT_TEXT, "t"),
+        2,
+        "X",
+        false,
+    );
+    b.apply(&doc).unwrap();
+
+    let text = doc.get_or_insert_text("t");
+    let txn = doc.transact();
+    assert_eq!(text.get_string(&txn), "😀Xabc");
+    assert_eq!(text.len(&txn), 6);
+}

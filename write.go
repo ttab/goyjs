@@ -57,11 +57,14 @@ var ErrStaleNode = errors.New("goyjs: node is gone")
 
 // ErrOutOfRange is the error a WriteError matches with errors.Is when
 // an index or length falls outside the target's current length,
-// counting the scope's own earlier ops. yjs would append, truncate or
-// pad; the module refuses instead, because an index past the end is a
-// view the caller has that the document no longer matches, and
-// placing the edit somewhere else is the failure to prevent. The
-// document is unchanged.
+// counting the scope's own earlier ops, or when a text index falls
+// between the two UTF-16 units of a surrogate pair. yjs would append,
+// truncate or pad past the end and split the character inside a pair;
+// the module refuses instead, because an index past the end is a view
+// the caller has that the document no longer matches, an index inside
+// a character is one no correct UTF-16 arithmetic produces, and in
+// either case placing the edit somewhere else is the failure to
+// prevent. The document is unchanged.
 var ErrOutOfRange = errors.New("goyjs: index out of range")
 
 // WriteError is a refused write: the batch a WriteTxn committed was
@@ -454,8 +457,8 @@ func (n *Node) target() writeTarget {
 // Insert inserts text at index in a YText or YXmlText, inheriting the
 // formatting in force at that index, as yjs's insert(index, text)
 // without attributes does. index is in UTF-16 code units and may equal
-// the text's length; larger is ErrOutOfRange from Commit. An empty
-// text inserts nothing, as in yjs.
+// the text's length; larger, or inside a surrogate pair, is
+// ErrOutOfRange from Commit. An empty text inserts nothing, as in yjs.
 func (n *Node) Insert(w *WriteTxn, index int, text string) {
 	if !w.checked(codeOutOfRange, checkIndex("Insert", index)) {
 		return
@@ -515,7 +518,8 @@ func (n *Node) InsertEmbed(w *WriteTxn, index int, embed Input, attrs Attrs) {
 }
 
 // Delete removes length UTF-16 units starting at index. A range past
-// the end is ErrOutOfRange from Commit.
+// the end, or one that starts or ends inside a surrogate pair, is
+// ErrOutOfRange from Commit.
 func (n *Node) Delete(w *WriteTxn, index, length int) {
 	if !w.checked(codeOutOfRange, checkIndex("Delete", index)) ||
 		!w.checked(codeOutOfRange, checkCount("Delete", length)) {
@@ -530,8 +534,9 @@ func (n *Node) Delete(w *WriteTxn, index, length int) {
 
 // Format applies format attributes over length UTF-16 units starting
 // at index, as yjs's format does. A Null value removes that attribute
-// over the range. A zero length changes nothing. A range past the end
-// is ErrOutOfRange from Commit.
+// over the range. A zero length changes nothing. A range past the end,
+// or one that starts or ends inside a surrogate pair, is ErrOutOfRange
+// from Commit.
 func (n *Node) Format(w *WriteTxn, index, length int, attrs Attrs) {
 	if !w.checked(codeOutOfRange, checkIndex("Format", index)) ||
 		!w.checked(codeOutOfRange, checkCount("Format", length)) ||
@@ -552,8 +557,8 @@ func (n *Node) Format(w *WriteTxn, index, length int, attrs Attrs) {
 // with attributes formats what it passes over, a Delete deletes at the
 // cursor. It is one op in the scope and so, like the whole scope, one
 // yrs transaction. A retain or delete that runs past the end of the
-// text is ErrOutOfRange from Commit. Nothing is stripped from a
-// trailing newline.
+// text, or lands inside a surrogate pair, is ErrOutOfRange from
+// Commit. Nothing is stripped from a trailing newline.
 func (n *Node) ApplyDelta(w *WriteTxn, delta Delta) {
 	if !w.checked(codeInvalidArgument, checkDelta(delta, "ApplyDelta")) {
 		return

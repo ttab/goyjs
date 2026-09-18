@@ -1,6 +1,10 @@
 package goyjs
 
-import "testing"
+import (
+	"bytes"
+	"errors"
+	"testing"
+)
 
 // The rich surface held to the reference yjs in both directions: the
 // shape the Elephant collaborative editing backend's frontend stores
@@ -629,5 +633,110 @@ func TestRichValuesAtArrayIndices(t *testing.T) {
 		if !jsonEqual(got, want) {
 			t.Fatalf("Go reads the %s-authored array differently from yjs:\n  go:  %v\n  yjs: %v", c.name, got, want)
 		}
+	}
+}
+
+// TestIndicesInsideSurrogatePairsAreRefused: an index between the two
+// UTF-16 units of one character is refused with ErrOutOfRange by every
+// text op and every delta cursor position, and the document is
+// unchanged in Go and in the yjs peer receiving Go's updates. yjs
+// itself accepts such an index and stores two lone surrogates; yrs
+// moves the split to the character boundary but keeps the caller's
+// count, and the update it encodes describes a document a yjs peer
+// reconstructs differently. Refusing is the deviation docs/abi.md
+// states. The write at the boundary after the pair lands and matches
+// the same yjs call.
+func TestIndicesInsideSurrogatePairsAreRefused(t *testing.T) {
+	h := requireHelper(t)
+
+	d := New()
+	defer d.Close()
+
+	// 😀 is one character and two units, so index 1 is inside it.
+	if err := d.MapSet("document", "emoji", XMLTextValue(nil, Delta{Insert("😀abc", nil)})); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	native := h.newDoc(t, 0)
+	defer h.destroyDoc(t, native)
+
+	peer := h.newDoc(t, 0)
+	defer h.destroyDoc(t, peer)
+
+	h.applyUpdateV1(t, native, d.EncodeStateV1())
+	h.applyUpdateV1(t, peer, d.EncodeStateV1())
+
+	at := textAt{"document", "emoji", -1}
+	before := d.StateVectorV1()
+
+	bold := Attrs{"bold": Bool(true)}
+
+	cases := []struct {
+		name string
+		op   func(w *WriteTxn, n *Node)
+	}{
+		{"insert", func(w *WriteTxn, n *Node) { n.Insert(w, 1, "X") }},
+		{"insert with attributes", func(w *WriteTxn, n *Node) { n.InsertWithAttributes(w, 1, "X", bold) }},
+		{"embed", func(w *WriteTxn, n *Node) {
+			n.InsertEmbed(w, 1, JSONMap(map[string]Input{"k": String("v")}), nil)
+		}},
+		{"delete starting inside", func(w *WriteTxn, n *Node) { n.Delete(w, 1, 1) }},
+		{"delete ending inside", func(w *WriteTxn, n *Node) { n.Delete(w, 0, 1) }},
+		{"format", func(w *WriteTxn, n *Node) { n.Format(w, 1, 2, bold) }},
+		{"delta retain", func(w *WriteTxn, n *Node) {
+			n.ApplyDelta(w, Delta{Retain(1, nil), Insert("X", nil)})
+		}},
+		{"delta retain formatting", func(w *WriteTxn, n *Node) {
+			n.ApplyDelta(w, Delta{Retain(1, bold)})
+		}},
+		{"delta delete", func(w *WriteTxn, n *Node) {
+			n.ApplyDelta(w, Delta{Delete(1)})
+		}},
+		// A pair the scope itself inserts: "😀" at 5 makes index 6
+		// fall inside the new one.
+		{"pair inserted by the scope", func(w *WriteTxn, n *Node) {
+			n.Insert(w, 5, "😀")
+			n.Insert(w, 6, "X")
+		}},
+	}
+
+	for _, c := range cases {
+		err := d.Write(func(w *WriteTxn) error {
+			c.op(w, goText(t, d, w.ReadTxn(), at).Node())
+
+			return nil
+		})
+		if !errors.Is(err, ErrOutOfRange) {
+			t.Errorf("%s: err=%v, want ErrOutOfRange", c.name, err)
+		}
+
+		if after := d.StateVectorV1(); !bytes.Equal(before, after) {
+			t.Errorf("%s changed the document: %x -> %x", c.name, before, after)
+		}
+	}
+
+	// The peer has nothing to receive, and the text is the seeded one
+	// on every side.
+	expectTextsAgree(t, h, d, native, peer, at, "after the refusals")
+
+	// The boundary after the pair is where yjs puts the same insert.
+	err := d.Write(func(w *WriteTxn) error {
+		goText(t, d, w.ReadTxn(), at).Node().Insert(w, 2, "X")
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("insert after the pair: %v", err)
+	}
+
+	h.xmlTextWrite(t, native, at, "insert", map[string]any{"index": 2, "value": "X"})
+
+	expectTextsAgree(t, h, d, native, peer, at, "insert after the pair")
+
+	txn := d.NewReadTxn()
+	defer txn.Commit()
+
+	if got := goText(t, d, txn, at); got.Len() != 6 || got.Delta()[0].Text != "😀Xabc" {
+		t.Errorf("after the insert: len %d, runs %+v; want 6 and \"😀Xabc\"", got.Len(), got.Delta())
 	}
 }

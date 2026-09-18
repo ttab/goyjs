@@ -12,14 +12,19 @@
 //! because yrs needs the store to itself to create a root and creating
 //! one writes nothing. Then, under a read transaction, every ref is
 //! resolved, every target checked against the kind its op needs, and
-//! every index and length checked against a ledger of lengths that
-//! starts from the document and advances op by op as if the ops had
-//! applied. Only then does one `transact_mut` open, apply the ops in
-//! order and commit. A refused batch has changed nothing, and the
-//! failure names the op that was refused.
+//! every index and length checked against a ledger (`ledger.rs`) of
+//! what each target holds, initialised from the document and advanced
+//! op by op as if the ops had applied. Only then does one
+//! `transact_mut` open, apply the ops in order and commit. A refused
+//! batch has changed nothing, and the failure names the op that was
+//! refused.
 //!
 //! Every index and length is in UTF-16 code units, which is what the
-//! document is configured to count and what yjs counts.
+//! document is configured to count and what yjs counts. An index that
+//! falls between the two units of a surrogate pair is refused as one
+//! past the end is: yrs would place the edit on a character boundary
+//! but count it where the caller said, and the update would describe
+//! a document no yjs peer reconstructs the same way.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,12 +32,13 @@ use std::sync::Arc;
 use yrs::branch::{Branch, BranchPtr};
 use yrs::types::{Attrs, TypeRef};
 use yrs::{
-    Array, ArrayRef, Doc, Map, MapRef, ReadTxn, Text, TextRef, Transact, TransactionMut, Xml,
-    XmlElementRef, XmlFragment, XmlFragmentRef, XmlTextRef,
+    Array, ArrayRef, Doc, Map, MapRef, Text, TextRef, Transact, TransactionMut, Xml, XmlElementRef,
+    XmlFragment, XmlFragmentRef, XmlTextRef,
 };
 
-use crate::error::{fail, Failure, INVALID_ARGUMENT, OUT_OF_RANGE};
-use crate::input::{check_delta, utf16_len, DeltaOp, Input};
+use crate::error::{fail, Failure, INVALID_ARGUMENT};
+use crate::input::{DeltaOp, Input};
+use crate::ledger::Sequence;
 use crate::refs;
 use crate::tree::{self, Decoder};
 
@@ -398,82 +404,35 @@ fn branch_of<R: AsRef<Branch>>(r: &R) -> BranchPtr {
     BranchPtr::from(branch)
 }
 
-/// The current length of a sequence target, in the units its ops use.
-fn length<T: ReadTxn>(txn: &T, branch: BranchPtr) -> u64 {
-    let len = match branch.type_ref() {
-        TypeRef::Text | TypeRef::XmlText => TextRef::from(branch).len(txn),
-        TypeRef::Array => ArrayRef::from(branch).len(txn),
-        _ => XmlFragmentRef::from(branch).len(txn),
-    };
-
-    u64::from(len)
-}
-
-fn out_of_range(what: &str, index: u64, n: Option<u64>, len: u64) -> Failure {
-    match n {
-        Some(n) => fail(
-            OUT_OF_RANGE,
-            format!("{what} of {n} at index {index} runs past the end of a target of length {len}"),
-        ),
-        None => fail(
-            OUT_OF_RANGE,
-            format!("{what} at index {index} is past the end of a target of length {len}"),
-        ),
-    }
-}
-
 /// Advances the ledger by one op, refusing any index or length the
-/// target's current length cannot honour.
-fn check(action: &Action, len: &mut u64) -> Result<(), Failure> {
-    let insert_at = |index: u32, added: u64, len: &mut u64| {
-        let index = u64::from(index);
-        if index > *len {
-            return Err(out_of_range("insert", index, None, *len));
-        }
-
-        *len += added;
-
-        Ok(())
-    };
-
-    let remove_at = |what: &str, index: u32, n: u32, len: &mut u64| {
-        let (index, n) = (u64::from(index), u64::from(n));
-        if index + n > *len {
-            return Err(out_of_range(what, index, Some(n), *len));
-        }
-
-        Ok(())
-    };
-
+/// target's current sequence cannot honour.
+fn check(action: &Action, seq: &mut Sequence) -> Result<(), Failure> {
     match action {
         Action::MapSet { .. }
         | Action::MapDelete { .. }
         | Action::AttrSet { .. }
         | Action::AttrRemove { .. } => Ok(()),
         Action::ArrayInsert { index, .. } | Action::XmlInsert { index, .. } => {
-            insert_at(*index, 1, len)
+            seq.insert_one("insert", u64::from(*index))
         }
         Action::ArrayPush { .. } | Action::XmlPush { .. } => {
-            *len += 1;
+            seq.push_one();
 
             Ok(())
         }
         Action::ArrayDelete { index, n }
         | Action::XmlDelete { index, n }
         | Action::TextDelete { index, n } => {
-            remove_at("delete", *index, *n, len)?;
-            *len -= u64::from(*n);
-
-            Ok(())
+            seq.remove("delete", u64::from(*index), u64::from(*n))
         }
-        Action::TextInsert { index, text, .. } => insert_at(*index, utf16_len(text), len),
-        Action::TextInsertEmbed { index, .. } => insert_at(*index, 1, len),
-        Action::TextFormat { index, n, .. } => remove_at("format", *index, *n, len),
-        Action::TextApplyDelta { delta } => {
-            *len = check_delta(delta, *len)?;
-
-            Ok(())
+        Action::TextInsert { index, text, .. } => {
+            seq.insert_str("insert", u64::from(*index), text)
         }
+        Action::TextInsertEmbed { index, .. } => seq.insert_one("insert", u64::from(*index)),
+        Action::TextFormat { index, n, .. } => {
+            seq.format("format", u64::from(*index), u64::from(*n))
+        }
+        Action::TextApplyDelta { delta } => seq.apply_delta(delta),
     }
 }
 
@@ -501,7 +460,7 @@ pub fn apply(doc: &Doc, ops: Vec<Op>, origin: &[u8]) -> Result<(), Failure> {
             resolved[i].0 = Some(refs::lookup(&txn, client, clock).map_err(|e| e.at(i))?);
         }
 
-        let mut ledger: HashMap<usize, u64> = HashMap::new();
+        let mut ledger: HashMap<usize, Sequence> = HashMap::new();
 
         for (i, (branch, action)) in resolved.iter().enumerate() {
             let branch = branch.expect("every target is resolved by now");
@@ -525,9 +484,11 @@ pub fn apply(doc: &Doc, ops: Vec<Op>, origin: &[u8]) -> Result<(), Failure> {
             // Keyed by the branch's address: a root and a ref can never
             // name the same type, and two refs to one type share it.
             let key = std::ptr::from_ref::<Branch>(&*branch) as usize;
-            let len = ledger.entry(key).or_insert_with(|| length(&txn, branch));
+            let seq = ledger
+                .entry(key)
+                .or_insert_with(|| Sequence::of(&txn, branch));
 
-            check(action, len).map_err(|e| e.at(i))?;
+            check(action, seq).map_err(|e| e.at(i))?;
         }
     }
 

@@ -48,8 +48,12 @@ Things worth knowing before you build on it:
   truncates or pads; a write here fails with `ErrOutOfRange` and
   changes nothing, because an index the document no longer matches
   is a stale view and placing the edit somewhere else is the failure
-  to avoid. A write into a node a peer has deleted fails with
-  `ErrStaleNode` the same way. Both are matched with `errors.Is`.
+  to avoid. An index between the two units of a surrogate pair - one
+  inside an emoji - is refused the same way: yjs would split the
+  character into two lone surrogates, and yrs would write an update no
+  yjs peer reconstructs to the same text. A write into a node a peer
+  has deleted fails with `ErrStaleNode`. Both errors are matched with
+  `errors.Is`.
 - **There is no transaction origin.** The module's write export takes
   one; no Go-side API sets it, and nothing observes one. See
   [`docs/abi.md`](docs/abi.md), "Notes on the write export".
@@ -159,9 +163,11 @@ yjs client's edit of another and landing the same way whichever order
 a third document receives them in, formatting over adjacent and
 overlapping runs against the delta each step states, indices yjs
 computed from its own document and Go then wrote at in Swedish copy
-with a flag emoji, a plain `Y.Text` nested and as a root, and rich
-values created at array indices. `awareness_test.go` runs the same way
-against `y-protocols/awareness`.
+with a flag emoji, a plain `Y.Text` nested and as a root, rich values
+created at array indices, and every text op refused at an index inside
+a surrogate pair while the write at the boundary after it lands where
+yjs puts it. `awareness_test.go` runs the same way against
+`y-protocols/awareness`.
 
 `golden_test.go` is the one test that needs no node: it replays the
 yjs-authored updates in `testdata/golden/utf16-offsets.json`, whose

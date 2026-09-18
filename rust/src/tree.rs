@@ -28,7 +28,8 @@ use yrs::{
 };
 
 use crate::error::{fail, Failure, INVALID_ARGUMENT};
-use crate::input::{check_delta, DeltaOp, Input, NodeAttrs};
+use crate::input::{DeltaOp, Input, NodeAttrs};
+use crate::ledger::Sequence;
 
 // Tags. The numbering follows goyjs.Kind so the Go decoder can convert
 // by cast, but that is a convenience, not a contract: the Go side
@@ -516,7 +517,7 @@ pub fn decode_value(dec: &mut Decoder, depth: usize) -> Result<Input, Failure> {
 
             // A fresh node starts empty, so a retain or delete may only
             // address what earlier ops of the same delta inserted.
-            check_delta(&delta, 0)?;
+            Sequence::default().apply_delta(&delta)?;
 
             if tag == TEXT {
                 Ok(Input::Text { attrs, delta })

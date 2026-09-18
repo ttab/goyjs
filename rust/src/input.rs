@@ -24,8 +24,6 @@ use yrs::{
     XmlFragmentRef, XmlTextRef,
 };
 
-use crate::error::{fail, Failure, OUT_OF_RANGE};
-
 /// Node attributes: yjs `setAttribute` values, which may be any tree
 /// value including a shared type.
 pub type NodeAttrs = Vec<(Arc<str>, Input)>;
@@ -191,59 +189,3 @@ impl DeltaOp {
     }
 }
 
-/// The length of `s` in UTF-16 code units, which is what every index
-/// and length crossing the ABI counts.
-pub fn utf16_len(s: &str) -> u64 {
-    s.chars().map(|c| c.len_utf16() as u64).sum()
-}
-
-/// Walks a delta against a text of length `len`, as applying it would,
-/// and returns the length afterwards. A retain or delete that runs past
-/// the end is `OUT_OF_RANGE`: yrs would panic in `remove` and stop
-/// short in `insert_format`, and an index past the end is a stale view
-/// the caller has to re-read.
-pub fn check_delta(ops: &[DeltaOp], mut len: u64) -> Result<u64, Failure> {
-    let mut cursor: u64 = 0;
-
-    for (i, op) in ops.iter().enumerate() {
-        match op {
-            DeltaOp::Insert(text, _) => {
-                let n = utf16_len(text);
-                cursor += n;
-                len += n;
-            }
-            DeltaOp::Embed(_, _) => {
-                cursor += 1;
-                len += 1;
-            }
-            DeltaOp::Retain(n, _) => {
-                let n = u64::from(*n);
-                if cursor + n > len {
-                    return Err(fail(
-                        OUT_OF_RANGE,
-                        format!(
-                            "delta op {i} retains {n} units at {cursor} in a text of length {len}"
-                        ),
-                    ));
-                }
-
-                cursor += n;
-            }
-            DeltaOp::Delete(n) => {
-                let n = u64::from(*n);
-                if cursor + n > len {
-                    return Err(fail(
-                        OUT_OF_RANGE,
-                        format!(
-                            "delta op {i} deletes {n} units at {cursor} in a text of length {len}"
-                        ),
-                    ));
-                }
-
-                len -= n;
-            }
-        }
-    }
-
-    Ok(len)
-}

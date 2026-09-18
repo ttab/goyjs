@@ -35,8 +35,9 @@ pub const OUT_OF_MEMORY: i32 = 5;
 /// shared type, or that has been deleted. A normal outcome of
 /// concurrent editing: the caller re-reads.
 pub const STALE_REF: i32 = 6;
-/// An index or length falls outside the target's current length. The
-/// caller's own arithmetic is wrong, or its view is stale.
+/// An index or length falls outside the target's current length, or a
+/// text index falls between the two UTF-16 units of a surrogate pair.
+/// The caller's own arithmetic is wrong, or its view is stale.
 pub const OUT_OF_RANGE: i32 = 7;
 
 /// The index `last_error_index` reports when a failure is not

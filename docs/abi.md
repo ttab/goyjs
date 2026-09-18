@@ -49,6 +49,8 @@ never the module.
   unit. The setting reaches nothing on the wire: yrs computes block
   lengths and clocks in UTF-16 regardless, so updates, diffs and state
   vectors are the same bytes whichever kind a store was created with.
+  An index between the two units of one character is refused; see
+  "Batch encoding".
 
 ## Calling conventions
 
@@ -88,7 +90,7 @@ larger crosses through linear memory:
 | 4 | `APPLY` | The update decoded but could not be integrated. The document's state is unspecified afterwards, as it is with yrs itself. |
 | 5 | `OUT_OF_MEMORY` | The decoder could not allocate. `mem_alloc` signals its own failure by returning 0 and does not set a code. |
 | 6 | `STALE_REF` | A ref names an item the document does not hold, that is not a shared type, or that has been deleted. |
-| 7 | `OUT_OF_RANGE` | An index or length falls outside the target's current length. |
+| 7 | `OUT_OF_RANGE` | An index or length falls outside the target's current length, or an index falls between the two UTF-16 units of a surrogate pair. |
 
 `STALE_REF` and `OUT_OF_RANGE` are separate because a caller must tell
 them apart: a stale ref is a normal outcome of concurrent editing - a
@@ -322,7 +324,8 @@ format with these rules:
 - `TEXT` and `XML_TEXT` are created empty, given their node attributes,
   and then have their delta applied, in that order. A retain or delete
   in the delta may only address what earlier ops of the same delta
-  inserted; running past that is `OUT_OF_RANGE`.
+  inserted; running past that, or ending inside a surrogate pair an
+  earlier op inserted, is `OUT_OF_RANGE`.
 - `XML_ELEM` is created with its tag and attributes and its children
   pushed in order; `XML_FRAG` likewise. A child that is not an
   `XML_TEXT`, `XML_ELEM` or `XML_FRAG` is `INVALID_ARGUMENT`.
@@ -347,11 +350,12 @@ format with these rules:
 
 `write_batch` takes an ordered list of ops. The module first creates any root
 targets, then resolves every ref and validates every index and length
-against a ledger of lengths - initialised from the document under a
-read transaction, then advanced op by op as if the ops had applied -
-and only then opens one `transact_mut`, applies the ops in order and
-commits. A refused batch has changed nothing, and `last_error_index`
-names the op refused.
+against a ledger of what each target holds - a text's UTF-16 units, an
+array's elements, an XML node's children, initialised from the
+document under a read transaction and then spliced op by op as if the
+ops had applied - and only then opens one `transact_mut`, applies the
+ops in order and commits. A refused batch has changed nothing, and
+`last_error_index` names the op refused.
 
 ```text
 batch   := varuint count, count × wop
@@ -412,6 +416,18 @@ Validation is stricter than yjs at the edges, on purpose:
   inserts newlines and yrs would panic in `remove_range`. An index past
   the end is a view a peer has already changed; placing the text
   somewhere else is the failure the ref model exists to prevent.
+- An index that falls between the two UTF-16 units of a surrogate pair
+  is `OUT_OF_RANGE` too - the index and the end of the range of every
+  text op, and every cursor position a delta's retains and deletes
+  reach, counting pairs the batch's own earlier ops inserted. yjs
+  splits the character there and stores two lone surrogates, which it
+  renders as U+FFFD. yrs moves the split to the character boundary but
+  keeps the caller's count as the block's declared length, so the
+  update it encodes describes a document a yjs peer reconstructs
+  differently from the one yrs holds, and the two diverge for good
+  with no error anywhere. No correct UTF-16 arithmetic produces such
+  an index; one that does is a stale view or a bug, which is what
+  `OUT_OF_RANGE` means.
 - A ref to a deleted type is `STALE_REF`, where yjs accepts the write
   and shows nothing for it.
 - An op applied to a type of the wrong kind - a text op on a map, a
