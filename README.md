@@ -130,16 +130,16 @@ between a real `yjs` Doc and a Go `Doc` and checks that content
 converges - maps, arrays, nested structures, v1 and v2 encoding, the
 transport of a `Y.Text` whose copy is Swedish and whose indices come
 from yjs, concurrent edits, bulk updates. `rich_read_test.go` holds
-the rich read surface to
-yjs: the delta, attributes and UTF-16 length Go reports for a
-`Y.XmlText` of embedded blocks with attributes, marks and an inline
-node equal what `toDelta()`, `getAttributes()` and `length` report,
-a `Node` handle re-reads a block by identity after peers have edited
-around it and reports it gone after they delete it, and the rendered
-strings of a formatted `Y.XmlText` and a `Y.XmlElement` equal yjs's
-`toString()`. `write_test.go` and `rich_write_test.go` cover the other
-direction: nested `Input` values written in Go read back on the Node
-side as the same `Y.Map` and `Y.Array` structure, and every rich write
+the rich read surface to yjs: the delta, attributes and UTF-16 length
+Go reports for a `Y.XmlText` of embedded blocks with attributes,
+marks and an inline node equal what `toDelta()`, `getAttributes()`
+and `length` report, a `Node` handle re-reads a block by identity
+after peers have edited around it and reports it gone after they
+delete it, and the rendered strings of a formatted `Y.XmlText` and a
+`Y.XmlElement` equal yjs's `toString()`. `write_test.go` and
+`rich_write_test.go` cover the other direction: nested `Input` values
+written in Go read back on the Node side as the same `Y.Map` and
+`Y.Array` structure, and every rich write
 op - insert inheriting and explicit, embed of a value and of a block,
 delete, format setting and removing, node attributes, `ApplyDelta`
 with every op kind, children of a fragment and an element - made in Go
@@ -179,8 +179,8 @@ to what the binding is held to, not an install-time resolution.
 
 Nothing else needs node. If `node_modules` is missing the helper-driven
 tests skip with a hint rather than fail, and `doc_test.go`,
-`wasm_test.go`, `golden_test.go` and the lib0 tests run regardless; `make build`, `make
-vet` and `make lint` never touch it.
+`wasm_test.go`, `golden_test.go` and the lib0 tests run regardless;
+`make build`, `make vet` and `make lint` never touch it.
 
 ## API sketch
 
