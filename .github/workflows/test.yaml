@@ -37,7 +37,7 @@ jobs:
       - name: Lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.13.2
+          version: v2.16
 
       - name: Node helper dependencies
         run: cd testdata/node && npm ci
